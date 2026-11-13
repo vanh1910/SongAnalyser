@@ -3,3 +3,6 @@
 temp/**
 .vscode
 tests
+__pycache__/
+*.py[cod]
+*$py.class
