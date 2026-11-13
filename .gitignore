@@ -2,3 +2,4 @@
 .venv
 temp/**
 .vscode
+tests
