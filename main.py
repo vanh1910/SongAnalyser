@@ -1,4 +1,4 @@
-from libManager.libManager import NavidromeClient
+from libManager import NavidromeClient
 
 client = NavidromeClient()
 
