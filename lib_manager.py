@@ -9,20 +9,53 @@ from __future__ import annotations
 import logging
 import os
 import re
+import wave
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import requests
 
 
+_PROJECT_ROOT = Path(__file__).resolve().parent
+
+# Servers may ignore a requested transcode format and return their configured
+# default. Map the delivered content type to a truthful file extension so the
+# pipeline can decide whether ffmpeg normalization is required.
+_CONTENT_TYPE_EXTENSIONS = {
+    "audio/wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+}
+_WAV_CONTENT_TYPES = {"audio/wav", "audio/wave", "audio/x-wav"}
+
+
+def _looks_like_wav(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(12)
+    except OSError:
+        return False
+    return len(header) == 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+
+
 def _load_environment_from_dotenv() -> None:
     """Load project environment variables from a local .env file when available."""
-    env_path = Path(__file__).resolve().parent.parent / ".env"
+    env_path = _PROJECT_ROOT / ".env"
     if not env_path.exists():
         return
 
     try:
-        from dotenv import load_dotenv # type: ignore
+        from dotenv import load_dotenv
     except ImportError:
         with env_path.open("r", encoding="utf-8") as env_file:
             for raw_line in env_file:
@@ -200,8 +233,8 @@ class NavidromeClient:
         return str(value)
 
     def _resolve_temp_dir(self) -> Path:
-        project_root = Path(__file__).resolve().parent.parent
-        temp_dir = project_root / "temp"
+        override = os.getenv("SONGANALYSER_TEMP_DIR")
+        temp_dir = Path(override).expanduser() if override else _PROJECT_ROOT / "temp"
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir.resolve()
 
@@ -221,6 +254,105 @@ class NavidromeClient:
         if re.fullmatch(r"[A-Za-z0-9]+", cleaned):
             return f".{cleaned}"
         return ".tmp"
+
+    @staticmethod
+    def _extract_subsonic_error(payload_text: str) -> str | None:
+        text = (payload_text or "").strip()
+        if not text:
+            return None
+
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return None
+
+        for element in root.iter():
+            if element.tag.lower().endswith("error"):
+                code = element.attrib.get("code")
+                message = element.attrib.get("message")
+                if message:
+                    if code:
+                        return f"[{code}] {message}"
+                    return message
+        return None
+
+    def _raise_if_binary_error_payload(
+        self,
+        response: requests.Response,
+        *,
+        track_id: str,
+        endpoint: str,
+    ) -> None:
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if not any(token in content_type for token in ("xml", "json", "text")):
+            return
+
+        body = response.content
+        body_text = body.decode("utf-8", errors="replace") if body else ""
+        subsonic_error = self._extract_subsonic_error(body_text)
+        if subsonic_error:
+            raise NavidromeDownloadError(
+                f"Navidrome returned an error payload while downloading track {track_id} via {endpoint}: {subsonic_error}"
+            )
+
+        preview = body_text.strip().replace("\n", " ")[:200]
+        raise NavidromeDownloadError(
+            f"Navidrome returned non-audio payload while downloading track {track_id} via {endpoint}. "
+            f"content_type={content_type or '<missing>'} preview={preview or '<empty>'}"
+        )
+
+    @staticmethod
+    def _validate_wav_file(file_path: Path) -> None:
+        try:
+            with wave.open(str(file_path), "rb") as wav_file:
+                channels = wav_file.getnchannels()
+                sample_rate = wav_file.getframerate()
+                frames = wav_file.getnframes()
+        except wave.Error as exc:
+            raise NavidromeDownloadError("Downloaded WAV file is invalid or corrupted.") from exc
+
+        if channels <= 0 or sample_rate <= 0 or frames <= 0:
+            raise NavidromeDownloadError("Downloaded WAV file has invalid audio metadata.")
+
+    def inspect_audio_file(self, file_path: str | Path) -> dict[str, Any]:
+        candidate = Path(file_path).expanduser().resolve(strict=False)
+        info: dict[str, Any] = {
+            "path": str(candidate),
+            "exists": candidate.exists(),
+            "suffix": candidate.suffix.lower(),
+        }
+
+        if not candidate.exists() or not candidate.is_file():
+            return info
+
+        info["size_bytes"] = candidate.stat().st_size
+
+        if candidate.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(candidate), "rb") as wav_file:
+                    channels = wav_file.getnchannels()
+                    sample_rate = wav_file.getframerate()
+                    frames = wav_file.getnframes()
+                    duration_seconds = frames / sample_rate if sample_rate > 0 else None
+            except wave.Error:
+                info["valid"] = False
+                info["format"] = "wav"
+                return info
+
+            info.update(
+                {
+                    "valid": True,
+                    "format": "wav",
+                    "channels": channels,
+                    "sample_rate": sample_rate,
+                    "frames": frames,
+                    "duration_seconds": duration_seconds,
+                }
+            )
+            return info
+
+        info["valid"] = info["size_bytes"] > 0
+        return info
 
     def test_connection(self) -> bool:
         """Check that Navidrome is reachable and credentials are valid."""
@@ -318,18 +450,49 @@ class NavidromeClient:
 
         return tracks
 
-    def download_track(self, track: dict[str, Any], temp_dir: str | Path | None = None) -> str:
-        """Download a single track to a temporary directory and return the saved path."""
+    def download_track(
+        self,
+        track: dict[str, Any],
+        temp_dir: str | Path | None = None,
+        *,
+        format: str | None = None,
+        max_bitrate: int | None = None,
+        use_download_endpoint: bool = False,
+        chunk_size: int = 8192,
+    ) -> str:
+        """Download a single track to a temporary directory and return the saved path.
+
+        Args:
+            track: Track dictionary containing at least an ``id`` key.
+            temp_dir: Optional destination directory. Defaults to configured temp dir.
+            format: Optional server-side target format (for example ``wav``).
+            max_bitrate: Optional Subsonic ``maxBitRate`` in kbps.
+            use_download_endpoint: Use ``download`` endpoint instead of ``stream``.
+            chunk_size: Streaming chunk size in bytes.
+        """
         track_id = self._as_str(track.get("id")) or ""
         if not track_id:
             raise NavidromeDownloadError("Track is missing an id and cannot be downloaded.")
+
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        if max_bitrate is not None and max_bitrate < 0:
+            raise ValueError("max_bitrate must be >= 0")
+
+        requested_format = self._as_str(format)
+        endpoint = "download" if use_download_endpoint else "stream"
+        query_params: dict[str, Any] = {"id": track_id}
+        if requested_format:
+            query_params["format"] = requested_format
+        if max_bitrate is not None:
+            query_params["maxBitRate"] = int(max_bitrate)
 
         suffix = self._as_str(track.get("suffix")) or ""
         if not suffix:
             path_value = self._as_str(track.get("path")) or ""
             if path_value:
                 suffix = Path(path_value).suffix
-        extension = self._safe_extension(suffix)
+        extension = self._safe_extension(requested_format if requested_format else suffix)
 
         base_dir = Path(temp_dir) if temp_dir is not None else self.temp_dir
         target_dir = Path(base_dir).expanduser().resolve(strict=False)
@@ -338,26 +501,60 @@ class NavidromeClient:
         safe_track_name = self._sanitize_filename(
             self._as_str(track.get("title")) or self._as_str(track.get("name")) or f"track-{track_id}"
         )
-        final_path = target_dir / f"{safe_track_name}_{track_id}{extension}"
-        temp_path = target_dir / f"{safe_track_name}_{track_id}.download" 
+        final_path: Path | None = None
+        temp_path = target_dir / f"{safe_track_name}_{track_id}.download"
+
+        response: requests.Response | None = None
 
         try:
             response = self._request(
-                "stream",
-                params={"id": track_id},
+                endpoint,
+                params=query_params,
                 stream=True,
                 expect_json=False,
             )
+            self._raise_if_binary_error_payload(response, track_id=track_id, endpoint=endpoint)
 
+            expected_bytes: int | None = None
             content_length = response.headers.get("Content-Length")
-            if response.status_code == 200 and content_length is not None:
-                pass
+            if content_length and content_length.isdigit():
+                expected_bytes = int(content_length)
+
+            bytes_written = 0
 
             with temp_path.open("wb") as handle:
-                for chunk in response.iter_content(chunk_size=8192):
+                for chunk in response.iter_content(chunk_size=chunk_size):
                     if chunk:
                         handle.write(chunk)
+                        bytes_written += len(chunk)
 
+            if bytes_written <= 0 or not temp_path.exists() or temp_path.stat().st_size <= 0:
+                raise NavidromeDownloadError(f"Downloaded file for track {track_id} is empty.")
+
+            if expected_bytes is not None and bytes_written < expected_bytes:
+                raise NavidromeDownloadError(
+                    f"Download for track {track_id} appears incomplete ({bytes_written}/{expected_bytes} bytes)."
+                )
+
+            delivered_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if requested_format:
+                delivered_extension = _CONTENT_TYPE_EXTENSIONS.get(delivered_type)
+                if delivered_extension is not None:
+                    extension = delivered_extension
+
+            if requested_format and requested_format.strip().lower().lstrip(".") == "wav":
+                if delivered_type in _WAV_CONTENT_TYPES or _looks_like_wav(temp_path):
+                    self._validate_wav_file(temp_path)
+                else:
+                    logger.warning(
+                        "Server did not return WAV for track %s (Content-Type: %s); "
+                        "using delivered %s for downstream normalization.",
+                        track_id,
+                        delivered_type or "unknown",
+                        extension,
+                    )
+
+            final_path = target_dir / f"{safe_track_name}_{track_id}{extension}"
             if temp_path.exists():
                 temp_path.replace(final_path)
             return str(final_path.resolve())
@@ -367,14 +564,17 @@ class NavidromeClient:
                     temp_path.unlink()
                 except OSError:
                     logger.warning("Failed to remove partial download: %s", temp_path)
-            if final_path.exists():
+            if final_path is not None and final_path.exists():
                 try:
                     final_path.unlink()
                 except OSError:
                     logger.warning("Failed to remove incomplete final download: %s", final_path)
-            if isinstance(exc, (NavidromeAuthenticationError, NavidromeAPIError, NavidromeNetworkError)):
+            if isinstance(exc, (NavidromeAuthenticationError, NavidromeAPIError, NavidromeNetworkError, NavidromeDownloadError)):
                 raise
             raise NavidromeDownloadError(f"Failed to download track {track_id}.") from exc
+        finally:
+            if response is not None:
+                response.close()
 
     def cleanup_temp_file(self, file_path: str | Path | None) -> bool:
         """Delete a file inside the configured temporary directory if it exists."""
