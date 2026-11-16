@@ -1,8 +1,11 @@
 .env
 .venv
 temp/**
+models/
 .vscode
-tests
 __pycache__/
+pycache/
 *.py[cod]
 *$py.class
+docs/
+tests/chat.json
