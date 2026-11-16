@@ -250,6 +250,25 @@ class DatabaseManager:
                 """
             )
 
+            # NULL values are distinct in SQLite UNIQUE constraints, so frame
+            # rows (pooling IS NULL) can accumulate duplicates. Collapse any
+            # existing duplicates, keeping the most recent write per key.
+            conn.execute(
+                """
+                DELETE FROM track_embeddings
+                WHERE id NOT IN (
+                    SELECT MAX(id)
+                    FROM track_embeddings
+                    GROUP BY
+                        track_id,
+                        embedding_kind,
+                        model_name,
+                        model_version,
+                        IFNULL(pooling, '')
+                )
+                """
+            )
+
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
@@ -470,6 +489,45 @@ class DatabaseManager:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows if r is not None]
 
+    def get_tracks_missing_embedding(
+        self,
+        *,
+        model_name: str,
+        model_version: str,
+        embedding_kind: str = "frame",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        if embedding_kind not in {"pooled", "frame"}:
+            raise ValueError("embedding_kind must be 'pooled' or 'frame'")
+
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT t.*
+            FROM tracks t
+            LEFT JOIN track_embeddings te
+                ON te.track_id = t.id
+                AND te.model_name = ?
+                AND te.model_version = ?
+                AND te.embedding_kind = ?
+            WHERE
+                te.id IS NULL
+                AND t.status != ?
+            ORDER BY t.updated_at ASC
+            LIMIT ?
+            """,
+            (
+                model_name,
+                model_version,
+                embedding_kind,
+                TrackStatus.PROCESSING.value,
+                limit,
+            ),
+        ).fetchall()
+        return [self._row_to_dict(r) for r in rows if r is not None]
+
     def update_processing_status(
         self,
         track_id: int,
@@ -646,35 +704,63 @@ class DatabaseManager:
 
         now = _utc_now_iso()
         with self.transaction() as conn:
-            conn.execute(
+            # Explicit update-then-insert keeps writes idempotent even though
+            # SQLite treats NULL pooling values as distinct in the UNIQUE
+            # constraint (frame-level embeddings use pooling=NULL).
+            updated = conn.execute(
                 """
-                INSERT INTO track_embeddings (
-                    track_id, embedding_kind, model_name, model_version, dtype,
-                    dim, frames, frame_dim, pooling, embedding_blob, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(track_id, embedding_kind, model_name, model_version, pooling)
-                DO UPDATE SET
-                    dtype = excluded.dtype,
-                    dim = excluded.dim,
-                    frames = excluded.frames,
-                    frame_dim = excluded.frame_dim,
-                    embedding_blob = excluded.embedding_blob,
-                    created_at = excluded.created_at
+                UPDATE track_embeddings
+                SET
+                    dtype = ?,
+                    dim = ?,
+                    frames = ?,
+                    frame_dim = ?,
+                    embedding_blob = ?,
+                    created_at = ?
+                WHERE
+                    track_id = ?
+                    AND embedding_kind = ?
+                    AND model_name = ?
+                    AND model_version = ?
+                    AND pooling IS ?
                 """,
                 (
-                    track_id,
-                    embedding_kind,
-                    model_name,
-                    model_version,
                     dtype,
                     dim,
                     frames,
                     frame_dim,
-                    pooling,
                     blob,
                     now,
+                    track_id,
+                    embedding_kind,
+                    model_name,
+                    model_version,
+                    pooling,
                 ),
             )
+
+            if updated.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT INTO track_embeddings (
+                        track_id, embedding_kind, model_name, model_version, dtype,
+                        dim, frames, frame_dim, pooling, embedding_blob, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        track_id,
+                        embedding_kind,
+                        model_name,
+                        model_version,
+                        dtype,
+                        dim,
+                        frames,
+                        frame_dim,
+                        pooling,
+                        blob,
+                        now,
+                    ),
+                )
 
     def get_embedding(
         self,
