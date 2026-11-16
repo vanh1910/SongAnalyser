@@ -1,0 +1,11 @@
+# Core runtime dependencies for SongAnalyser.
+#
+# Use the TensorFlow-enabled Essentia build: the plain `essentia` wheel omits
+# TensorflowPredictEffnetDiscogs / TensorflowPredict2D. Essentia ships CPython
+# 3.14 manylinux wheels as of 2.1b6.dev1438, so the pipeline and worker can run
+# in the same virtual environment.
+# Use `pip install --pre -r requirements.txt` if pre-releases are skipped.
+essentia-tensorflow>=2.1b6.dev1438
+numpy>=2.5,<3
+requests>=2.34,<3
+python-dotenv>=1.2,<2
