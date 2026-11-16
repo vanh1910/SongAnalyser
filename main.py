@@ -16,6 +16,5 @@ try:
             print(f"Downloaded: {file_path}")
 
             client.cleanup_temp_file(file_path)
-
 finally:
     client.close()
