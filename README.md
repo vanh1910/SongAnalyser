@@ -5,9 +5,10 @@
 This project currently includes:
 
 - A Navidrome/Subsonic client in `lib_manager.py` for library access, transcoding-aware downloads, and temporary file cleanup.
-- A local SQLite database manager in `db_manager.py` for metadata, processing state, embeddings, and optional genre predictions.
-- A sequential processing pipeline in `pipeline.py` with isolated Essentia inference in `inference_worker.py`.
+- A local SQLite database manager in `db_manager.py` for metadata, processing state, embeddings, optional genre predictions, and optional MusiCNN MSD tags.
+- A sequential processing pipeline in `pipeline.py` with isolated Essentia inference in `inference_worker.py`; the worker runs one model family per invocation (EffNet and, optionally, MusiCNN).
 - Environment-driven configuration in `pipeline_config.py`.
+- A read-only `similarity_report.py` for neighbor, genre, and optional MSD tag reports.
 
 The database layer is intentionally simple and explicit (no ORM) to keep maintenance easy and behavior predictable.
 
@@ -19,8 +20,8 @@ Execution phases:
 
 1. **Initialization** — load configuration, open SQLite, recover stale `PROCESSING` jobs, verify model/worker files, verify Navidrome connectivity, prepare the temp workspace, and run a 10-second synthetic-audio smoke test.
 2. **Library sync** — page through Navidrome albums, upsert album metadata, fetch and upsert each album's tracks. A failing album is logged and skipped; authentication failures abort the run. Existing `COMPLETED` rows are never reset by re-sync.
-3. **Track selection** — read eligible tracks in bounded batches: `PENDING`, plus `FAILED` whose retry cooldown has elapsed. Retry-exhausted `FAILED` tracks are skipped without blocking the queue. `--repair-missing` additionally reprocesses `COMPLETED` tracks that lack embeddings for the configured model version.
-4. **Track processing** — mark `PROCESSING`, request WAV from Navidrome, validate/inspect the file, normalize with ffmpeg when the server returns another format or an invalid WAV, run Essentia in a subprocess, validate outputs, persist results, mark `COMPLETED`, and remove every temporary artifact. Failures mark the track `FAILED` with a retry cooldown.
+3. **Track selection** — read eligible tracks in bounded batches: `PENDING`, plus `FAILED` whose retry cooldown has elapsed. Retry-exhausted `FAILED` tracks are skipped without blocking the queue. `--repair-missing` additionally reprocesses `COMPLETED` tracks that lack embeddings for the configured model version. `--backfill-musicnn` selects `COMPLETED` tracks missing MusiCNN embeddings and routes them through MusiCNN only.
+4. **Track processing** — mark `PROCESSING`, request WAV from Navidrome, validate/inspect the file, normalize with ffmpeg when the server returns another format or an invalid WAV, run Essentia in a subprocess per enabled model family, validate outputs, persist results, mark `COMPLETED`, and remove every temporary artifact. Failures mark the track `FAILED` with a retry cooldown.
 
 ### Installation
 
@@ -44,8 +45,10 @@ Place these in `models/` (or point `SONGANALYSER_MODEL_DIR` elsewhere). Download
 | Embedding | `discogs-effnet-bs64-1.pb` | `TensorflowPredictEffnetDiscogs`, 1280-dim output |
 | Genre (optional) | `genre_discogs400-discogs-effnet-1.pb` | `TensorflowPredict2D`, 400 classes |
 | Genre labels | `genre_discogs400-discogs-effnet-1.json` | Official Essentia metadata (`classes` array) or a plain JSON list of exactly 400 labels |
+| MusiCNN (optional) | `msd-musicnn-1.pb` | `TensorflowPredictMusiCNN`, 200-d embeddings + 50 MSD tags |
+| MusiCNN labels | `msd-musicnn-1.json` | Official Essentia metadata (`classes` array) with exactly 50 labels |
 
-Missing files fail initialization with exit code `2` and the exact expected paths.
+Missing files fail initialization with exit code `2` and the exact expected paths. The MusiCNN files are available at <https://essentia.upf.edu/models/feature-extractors/musicnn/msd-musicnn-1.pb> and <https://essentia.upf.edu/models/feature-extractors/musicnn/msd-musicnn-1.json>. MusiCNN labels are Last.fm/MSD tags, not Discogs genres; they are stored in `tag_predictions` and never overwrite `genre_predictions`.
 
 ### Running
 
@@ -62,12 +65,20 @@ python pipeline.py --mode test --skip-sync --max-tracks 1
 # Embeddings only
 python pipeline.py --mode test --no-genre
 
+# Enable MusiCNN alongside EffNet (requires the two model files above)
+python pipeline.py --mode test --skip-sync --max-tracks 1 --enable-musicnn
+
+# Backfill MusiCNN results for already COMPLETED tracks (EffNet rows untouched)
+python pipeline.py --backfill-musicnn --max-tracks 50
+
 # Reprocess COMPLETED tracks missing embeddings for the current model version
 python pipeline.py --mode full --repair-missing
 
 # Skip the startup smoke test (for example on a very slow machine)
 python pipeline.py --mode test --skip-smoke-test
 ```
+
+`--skip-sync` still initializes the Navidrome client and checks connectivity. MusiCNN is opt-in: with no `--enable-musicnn` and no `SONGANALYSER_ENABLE_MUSICNN`, the pipeline behaves exactly as before.
 
 Exit codes: `0` success, `1` unexpected failure, `2` configuration/model/preflight failure, `3` Navidrome authentication/configuration failure.
 
@@ -81,7 +92,12 @@ All settings are environment variables (see `.env.example`). Relative paths reso
 | `SONGANALYSER_DB_PATH` | `temp/songanalyser.db` | SQLite database |
 | `SONGANALYSER_TEMP_DIR` | `temp` | Downloads, inference outputs, run directories |
 | `SONGANALYSER_MODEL_DIR` | `models` | Model directory |
+| `SONGANALYSER_MUSICNN_MODEL` | `msd-musicnn-1.pb` | MusiCNN graph file |
+| `SONGANALYSER_MUSICNN_LABELS` | `msd-musicnn-1.json` | 50 MSD tag labels |
 | `SONGANALYSER_ENABLE_GENRE` | `true` | Toggle genre prediction |
+| `SONGANALYSER_ENABLE_MUSICNN` | `false` | Toggle opt-in MusiCNN analysis |
+| `SONGANALYSER_MUSICNN_MODEL_NAME` | `msd-musicnn` | Stored model key for MusiCNN embeddings/tags |
+| `SONGANALYSER_MUSICNN_MODEL_VERSION` | `1` | Stored model version for MusiCNN rows |
 | `SONGANALYSER_MAX_TRACKS_PER_RUN` | `0` | Limit per run (`0` = unlimited) |
 | `SONGANALYSER_TEST_MAX_TRACKS` | `5` | Limit applied in `--mode test` when unset |
 | `SONGANALYSER_BATCH_SIZE` | `50` | Queue/batch fetch size |
@@ -105,8 +121,10 @@ All settings are environment variables (see `.env.example`). Relative paths reso
 
 - `PENDING` → new or recovered tracks.
 - `PROCESSING` → in flight; recovered automatically on the next run once older than `SONGANALYSER_STALE_PROCESSING_SECONDS`.
-- `COMPLETED` → both frame-level and mean-pooled embeddings (and optional 400-class genre scores) persisted.
+- `COMPLETED` → both frame-level and mean-pooled embeddings (and optional 400-class genre scores) persisted. With MusiCNN enabled, 200-d embeddings and 50 MSD tags are persisted alongside the EffNet rows.
 - `FAILED` → error columns populated, `processing_attempts` incremented, `next_retry_at` set to now + `SONGANALYSER_RETRY_DELAY_SECONDS`.
+
+`--backfill-musicnn` temporarily moves selected `COMPLETED` rows to `PROCESSING` and back; existing EffNet/genre rows are not rewritten.
 
 Failures are isolated per track: download, audio validation, ffmpeg, inference timeout/crash, invalid output, and database errors all record an error code and continue with the next track. A track is never marked `COMPLETED` before its results are persisted. Authentication errors and `Ctrl-C` reset the in-flight track to `PENDING` so a corrected run resumes immediately.
 
@@ -120,7 +138,7 @@ Temporary artifacts live under `<temp>/runs/<track_id>-<uuid>/` and are removed 
 - Schema initialization and indexing (`initialize`).
 - Idempotent album/track upserts.
 - Processing queue and state transitions.
-- Embedding and genre prediction persistence.
+- Embedding, genre prediction, and MSD tag persistence.
 - Recovery of stale `PROCESSING` rows after interruption.
 
 Status lifecycle for each track:
@@ -177,6 +195,12 @@ Interrupted runs are recovered with `recover_stale_processing(max_age_seconds)` 
 - `created_at`
 - Unique key: (`track_id`, `model_name`, `model_version`)
 
+### `tag_predictions` (optional, schema v2)
+
+- Same columns and unique key as `genre_predictions`.
+- Stores the 50 Last.fm/MSD tags from MusiCNN, separate from Discogs genres.
+- Schema v2 adds this table additively; upgrading a v1 database leaves existing rows untouched.
+
 ## Embedding Storage Strategy
 
 The database supports storing both:
@@ -198,7 +222,38 @@ Trade-offs:
 	- Best flexibility for future experimentation and production retrieval.
 	- Higher storage cost, but avoids recomputation.
 
+EffNet (1280-d) and MusiCNN (200-d) embeddings are keyed by `model_name`/`model_version`, so both families coexist in `track_embeddings` without overwriting each other.
+
 Large numerical arrays are stored as binary float32 bytes, not JSON.
+
+## Similarity report
+
+`similarity_report.py` is read-only: it opens SQLite in `mode=ro`, never contacts Navidrome, and never imports Essentia/TensorFlow.
+
+```bash
+# Default: EffNet neighbors + Discogs genres
+python similarity_report.py --limit 5
+
+# MusiCNN neighbors + MSD tags
+python similarity_report.py --embedding-model msd-musicnn --embedding-version 1 \
+  --tag-model msd-musicnn --tag-version 1 --limit 5
+
+# JSON with neighbors/genres off and tags only
+python similarity_report.py --embedding-model msd-musicnn --embedding-version 1 \
+  --tag-model msd-musicnn --tag-version 1 --neighbors 0 --genres 0 --tags 10 --json
+```
+
+Tag reporting is off unless `--tag-model`, `--tag-version`, or `--tags` is given, so existing reports are unchanged when MusiCNN is not used. The model name/version fall back to `SONGANALYSER_MUSICNN_MODEL_NAME` / `SONGANALYSER_MUSICNN_MODEL_VERSION` (`msd-musicnn` / `1` by default); `--tags 0` disables the section even when a tag model is supplied. Genre output remains controlled by `--genre-model`, `--genre-version`, and `--genres`.
+
+The reported tags are Last.fm/MSD tags, not Discogs genres. Genres and tags are read from separate tables (`genre_predictions` and `tag_predictions`).
+
+### Duplicate songs
+
+Duplicate copies of the same song are common when the library contains the same album more than once (for example `ARTIFACTS:VØID` and `ARTIFACTS：VØID`, with different Navidrome IDs and sometimes translated titles or artist aliases). Deduplication is **on by default for the MusiCNN embedding model** (`--embedding-model msd-musicnn`, or the configured `SONGANALYSER_MUSICNN_MODEL_NAME`) and off for EffNet, so existing EffNet reports are unchanged.
+
+- Two tracks are grouped when their cosine similarity is at least `--dedupe-threshold` (default `0.999`), or at least `--dedupe-metadata-threshold` (default `0.99`) *and* their normalized titles match with a matching album or artist. Normalization folds case, Unicode width, and punctuation.
+- Only one representative (the lowest local track ID) is reported, with the other copies listed under `Duplicate copies:` / `duplicates`. Duplicate copies are also excluded from every `Similar tracks` list, so neighbors are unique songs. The JSON output includes a `deduplication` summary.
+- Use `--no-dedupe` to restore the old behavior, or `--dedupe` to enable it for another embedding model. Thresholds must be between `-1` and `1`.
 
 ## Example Usage
 
@@ -255,10 +310,10 @@ db.close()
 The test suite uses the Python standard library `unittest` and mocks Navidrome, the inference worker, and ffmpeg, so Essentia and the model files are **not** required:
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py"
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"
 ```
 
-`numpy` is required because embedding/genre outputs are validated in the parent process.
+`numpy` is required because embedding/genre/tag outputs are validated in the parent process.
 
 A real end-to-end smoke test runs automatically on the first pipeline invocation; use `--skip-smoke-test` only when you have another way to validate the worker.
 
