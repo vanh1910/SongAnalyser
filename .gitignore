@@ -9,3 +9,4 @@ pycache/
 *$py.class
 docs/
 tests/chat.json
+AGENTS.md
