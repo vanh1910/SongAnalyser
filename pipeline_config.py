@@ -34,6 +34,11 @@ class PipelineConfig:
     worker_script_path: Path
     worker_python: str
     enable_genre: bool
+    enable_musicnn: bool
+    musicnn_model_path: Path
+    musicnn_labels_path: Path
+    musicnn_model_name: str
+    musicnn_model_version: str
     max_tracks_per_run: int
     test_mode_max_tracks: int
     batch_size: int
@@ -64,6 +69,7 @@ class PipelineConfig:
         mode: str,
         max_tracks_override: int | None,
         enable_genre_override: bool | None,
+        enable_musicnn_override: bool | None = None,
     ) -> "PipelineConfig":
         project_root = Path(__file__).resolve().parent
         db_path = _project_path(
@@ -75,9 +81,17 @@ class PipelineConfig:
         effnet_model_path = model_dir / os.getenv("SONGANALYSER_EFFNET_MODEL", "discogs-effnet-bs64-1.pb")
         genre_model_path = model_dir / os.getenv("SONGANALYSER_GENRE_MODEL", "genre_discogs400-discogs-effnet-1.pb")
         genre_labels_path = model_dir / os.getenv("SONGANALYSER_GENRE_LABELS", "genre_discogs400-discogs-effnet-1.json")
+        musicnn_model_path = model_dir / os.getenv("SONGANALYSER_MUSICNN_MODEL", "msd-musicnn-1.pb")
+        musicnn_labels_path = model_dir / os.getenv("SONGANALYSER_MUSICNN_LABELS", "msd-musicnn-1.json")
 
         default_enable_genre = _as_bool(os.getenv("SONGANALYSER_ENABLE_GENRE"), True)
         enable_genre = enable_genre_override if enable_genre_override is not None else default_enable_genre
+        default_enable_musicnn = _as_bool(os.getenv("SONGANALYSER_ENABLE_MUSICNN"), False)
+        enable_musicnn = (
+            enable_musicnn_override
+            if enable_musicnn_override is not None
+            else default_enable_musicnn
+        )
 
         env_max_tracks = int(os.getenv("SONGANALYSER_MAX_TRACKS_PER_RUN", "0"))
         max_tracks = max_tracks_override if max_tracks_override is not None else env_max_tracks
@@ -96,6 +110,11 @@ class PipelineConfig:
             worker_script_path=project_root / "inference_worker.py",
             worker_python=os.getenv("SONGANALYSER_WORKER_PYTHON", sys.executable),
             enable_genre=enable_genre,
+            enable_musicnn=enable_musicnn,
+            musicnn_model_path=musicnn_model_path,
+            musicnn_labels_path=musicnn_labels_path,
+            musicnn_model_name=os.getenv("SONGANALYSER_MUSICNN_MODEL_NAME", "msd-musicnn"),
+            musicnn_model_version=os.getenv("SONGANALYSER_MUSICNN_MODEL_VERSION", "1"),
             max_tracks_per_run=max_tracks,
             test_mode_max_tracks=int(os.getenv("SONGANALYSER_TEST_MAX_TRACKS", "5")),
             batch_size=int(os.getenv("SONGANALYSER_BATCH_SIZE", "50")),

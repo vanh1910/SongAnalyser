@@ -38,7 +38,7 @@ from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from db_manager import DatabaseManager, TrackStatus
 from lib_manager import (
@@ -55,6 +55,8 @@ LOGGER = logging.getLogger("songanalyser.pipeline")
 
 EMBEDDING_DIM = 1280
 GENRE_CLASSES = 400
+MUSICNN_EMBEDDING_DIM = 200
+MUSICNN_TAG_CLASSES = 50
 SMOKE_TEST_SECONDS = 10.0
 SMOKE_TEST_FREQUENCY = 440.0
 OUTPUT_TAIL_LIMIT = 2000
@@ -83,6 +85,16 @@ class TrackProcessingError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class WorkerOutputs:
+    """Artifact paths produced by one worker invocation."""
+
+    embedding_path: Path
+    genre_path: Path | None
+    tag_path: Path | None
+    result_path: Path
+
+
+@dataclass(frozen=True)
 class WorkerResult:
     success: bool
     exit_code: int | None
@@ -94,6 +106,12 @@ class WorkerResult:
     duration_seconds: float
     error: str | None = None
     error_code: str | None = None
+    model_family: str = "effnet"
+    tag_path: Path | None = None
+    outputs: WorkerOutputs | None = None
+
+
+ProcessingScope = Literal["effnet", "musicnn", "both"]
 
 
 @dataclass(frozen=True)
@@ -118,11 +136,12 @@ class SyncSummary:
 class SelectionStats:
     selected_primary: int = 0
     selected_repair: int = 0
+    selected_musicnn_backfill: int = 0
     skipped_retry_exhausted: int = 0
 
     @property
     def selected(self) -> int:
-        return self.selected_primary + self.selected_repair
+        return self.selected_primary + self.selected_repair + self.selected_musicnn_backfill
 
 
 @dataclass(frozen=True)
@@ -141,6 +160,7 @@ class ProcessingStats:
     completed: int = 0
     failed: int = 0
     repaired: int = 0
+    musicnn_backfilled: int = 0
     duration_seconds: float = 0.0
 
 
@@ -172,6 +192,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum tracks to process this run (0 or omitted: use configuration).",
     )
     parser.add_argument("--no-genre", action="store_true", help="Disable genre prediction.")
+    parser.add_argument(
+        "--enable-musicnn",
+        action="store_true",
+        help="Enable the optional MusiCNN embedding/tag model.",
+    )
+    parser.add_argument(
+        "--backfill-musicnn",
+        action="store_true",
+        help="Backfill MusiCNN results for COMPLETED tracks (implies --enable-musicnn).",
+    )
     parser.add_argument("--skip-sync", action="store_true", help="Skip Navidrome metadata sync.")
     parser.add_argument("--skip-smoke-test", action="store_true", help="Skip the synthetic-audio smoke test.")
     parser.add_argument(
@@ -193,6 +223,7 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
         mode=args.mode,
         max_tracks_override=args.max_tracks,
         enable_genre_override=False if args.no_genre else None,
+        enable_musicnn_override=True if args.enable_musicnn or args.backfill_musicnn else None,
     )
     if config.mode == "test" and config.max_tracks_per_run <= 0:
         config = replace(config, max_tracks_per_run=config.test_mode_max_tracks)
@@ -206,19 +237,29 @@ def configure_logging(level: str) -> None:
     )
 
 
-def _load_genre_labels(path: Path) -> list[str]:
-    """Load the 400 class labels from Essentia metadata or a plain JSON list."""
+def _load_label_list(path: Path, *, expected: int, description: str) -> list[str]:
+    """Load exactly `expected` labels from Essentia metadata or a plain JSON list."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise PipelineInitializationError(f"Unable to read genre labels file: {path}") from exc
+        raise PipelineInitializationError(f"Unable to read {description} labels file: {path}") from exc
 
     labels = payload.get("classes") if isinstance(payload, dict) else payload
-    if not isinstance(labels, list) or len(labels) != GENRE_CLASSES:
+    if not isinstance(labels, list) or len(labels) != expected:
         raise PipelineInitializationError(
-            f"Genre labels file must contain {GENRE_CLASSES} labels: {path}"
+            f"{description} labels file must contain {expected} labels: {path}"
         )
     return [str(label) for label in labels]
+
+
+def _load_genre_labels(path: Path) -> list[str]:
+    """Load the 400 class labels from Essentia metadata or a plain JSON list."""
+    return _load_label_list(path, expected=GENRE_CLASSES, description="Genre")
+
+
+def _load_musicnn_labels(path: Path) -> list[str]:
+    """Load the 50 MSD tag labels used by the MusiCNN classifier."""
+    return _load_label_list(path, expected=MUSICNN_TAG_CLASSES, description="MusicNN tag")
 
 
 def preflight_models(config: PipelineConfig) -> None:
@@ -234,6 +275,12 @@ def preflight_models(config: PipelineConfig) -> None:
         if not config.genre_labels_path.is_file():
             missing.append(f"genre labels: {config.genre_labels_path}")
 
+    if config.enable_musicnn:
+        if not config.musicnn_model_path.is_file():
+            missing.append(f"MusiCNN model: {config.musicnn_model_path}")
+        if not config.musicnn_labels_path.is_file():
+            missing.append(f"MusiCNN tag labels: {config.musicnn_labels_path}")
+
     if not config.worker_script_path.is_file():
         missing.append(f"inference worker: {config.worker_script_path}")
 
@@ -248,6 +295,8 @@ def preflight_models(config: PipelineConfig) -> None:
 
     if config.enable_genre:
         _load_genre_labels(config.genre_labels_path)
+    if config.enable_musicnn:
+        _load_musicnn_labels(config.musicnn_labels_path)
 
 
 def sync_library(config: PipelineConfig, db: DatabaseManager, client: NavidromeClient) -> SyncSummary:
@@ -365,14 +414,25 @@ def _iter_queue(
         window = batch_size
 
 
+def _with_processing_scope(track: dict[str, Any], scope: ProcessingScope) -> dict[str, Any]:
+    """Annotate a selected row so ``process_track`` knows which models to run."""
+    annotated = dict(track)
+    annotated["_processing_scope"] = scope
+    return annotated
+
+
 def iter_eligible_tracks(
     config: PipelineConfig,
     db: DatabaseManager,
     *,
     repair_missing: bool = False,
+    backfill_musicnn: bool = False,
     stats: SelectionStats | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield tracks eligible for processing, one batch at a time."""
+    if backfill_musicnn and not config.enable_musicnn:
+        raise PipelineInitializationError("--backfill-musicnn requires MusicNN to be enabled")
+
     stats = stats if stats is not None else SelectionStats()
     batch_size = max(1, config.batch_size)
     limit = config.max_tracks_per_run
@@ -380,10 +440,11 @@ def iter_eligible_tracks(
     emitted = 0
 
     LOGGER.info(
-        "Selecting tracks: batch_size=%d limit=%s repair_missing=%s max_retries=%d",
+        "Selecting tracks: batch_size=%d limit=%s repair_missing=%s backfill_musicnn=%s max_retries=%d",
         batch_size,
         "unlimited" if limit <= 0 else limit,
         repair_missing,
+        backfill_musicnn,
         config.max_retries,
     )
 
@@ -406,7 +467,7 @@ def iter_eligible_tracks(
 
         stats.selected_primary += 1
         emitted += 1
-        yield track
+        yield _with_processing_scope(track, "both")
         if limit > 0 and emitted >= limit:
             return
 
@@ -424,14 +485,33 @@ def iter_eligible_tracks(
         ):
             stats.selected_repair += 1
             emitted += 1
-            yield track
+            yield _with_processing_scope(track, "both")
+            if limit > 0 and emitted >= limit:
+                return
+
+    if backfill_musicnn:
+        for track in _iter_queue(
+            lambda window: db.get_tracks_missing_embedding(
+                model_name=config.musicnn_model_name,
+                model_version=config.musicnn_model_version,
+                embedding_kind="frame",
+                limit=window,
+            ),
+            batch_size=batch_size,
+            skip_ids=skip_ids,
+            predicate=lambda row: row.get("status") == TrackStatus.COMPLETED.value,
+        ):
+            stats.selected_musicnn_backfill += 1
+            emitted += 1
+            yield _with_processing_scope(track, "musicnn")
             if limit > 0 and emitted >= limit:
                 return
 
     LOGGER.info(
-        "Selection exhausted: primary=%d repair=%d skipped_retry_exhausted=%d",
+        "Selection exhausted: primary=%d repair=%d musicnn_backfill=%d skipped_retry_exhausted=%d",
         stats.selected_primary,
         stats.selected_repair,
+        stats.selected_musicnn_backfill,
         stats.skipped_retry_exhausted,
     )
 
@@ -457,28 +537,67 @@ def _synth_smoke_wav(path: Path) -> None:
         wav_file.writeframes(samples.tobytes())
 
 
+def _validate_model_family(model_family: str) -> str:
+    if model_family not in {"effnet", "musicnn"}:
+        raise ValueError(f"unsupported model family: {model_family}")
+    return model_family
+
+
+def _worker_output_paths(
+    output_dir: Path,
+    *,
+    model_family: str,
+    enable_genre: bool,
+    enable_tags: bool,
+) -> WorkerOutputs:
+    model_family = _validate_model_family(model_family)
+    is_musicnn = model_family == "musicnn"
+    prefix = "musicnn_" if is_musicnn else ""
+
+    genre_path: Path | None = None
+    tag_path: Path | None = None
+    if not is_musicnn and enable_genre:
+        genre_path = output_dir / "genre.npy"
+    if is_musicnn and enable_tags:
+        tag_path = output_dir / "tag.npy"
+
+    return WorkerOutputs(
+        embedding_path=output_dir / f"{prefix}embedding.npy",
+        genre_path=genre_path,
+        tag_path=tag_path,
+        result_path=output_dir / f"{prefix}result.json",
+    )
+
+
 def _worker_command(
     config: PipelineConfig,
     *,
     audio_path: Path,
     output_dir: Path,
     enable_genre: bool,
-) -> tuple[list[str], Path, Path | None, Path]:
-    embedding_path = output_dir / "embedding.npy"
-    genre_path = output_dir / "genre.npy" if enable_genre else None
-    result_path = output_dir / "result.json"
+    model_family: str = "effnet",
+    enable_tags: bool = False,
+) -> tuple[list[str], WorkerOutputs]:
+    """Build one worker invocation and describe the artifacts it will write."""
+    model_family = _validate_model_family(model_family)
+    outputs = _worker_output_paths(
+        output_dir,
+        model_family=model_family,
+        enable_genre=enable_genre,
+        enable_tags=enable_tags,
+    )
 
     command = [
         config.worker_python,
         str(config.worker_script_path),
+        "--model-family",
+        model_family,
         "--audio-path",
         str(audio_path),
-        "--effnet-model",
-        str(config.effnet_model_path),
         "--embedding-output",
-        str(embedding_path),
+        str(outputs.embedding_path),
         "--result-json",
-        str(result_path),
+        str(outputs.result_path),
         "--threads",
         str(config.threads),
         "--target-sr",
@@ -486,17 +605,31 @@ def _worker_command(
         "--max-seconds",
         str(config.max_seconds),
     ]
-    if enable_genre and genre_path is not None:
-        command.extend(
-            [
-                "--genre-model",
-                str(config.genre_model_path),
-                "--genre-output",
-                str(genre_path),
-                "--enable-genre",
-            ]
-        )
-    return command, embedding_path, genre_path, result_path
+
+    if model_family == "musicnn":
+        command.extend(["--musicnn-model", str(config.musicnn_model_path)])
+        if outputs.tag_path is not None:
+            command.extend(
+                [
+                    "--enable-tags",
+                    "--tag-output",
+                    str(outputs.tag_path),
+                ]
+            )
+    else:
+        command.extend(["--effnet-model", str(config.effnet_model_path)])
+        if outputs.genre_path is not None:
+            command.extend(
+                [
+                    "--genre-model",
+                    str(config.genre_model_path),
+                    "--genre-output",
+                    str(outputs.genre_path),
+                    "--enable-genre",
+                ]
+            )
+
+    return command, outputs
 
 
 def _read_result_json(path: Path) -> dict[str, Any] | None:
@@ -514,13 +647,18 @@ def run_worker(
     output_dir: Path,
     timeout_seconds: int,
     enable_genre: bool,
+    model_family: str = "effnet",
+    enable_tags: bool = False,
 ) -> WorkerResult:
-    """Run the isolated Essentia worker and return a structured result."""
-    command, embedding_path, genre_path, result_path = _worker_command(
+    """Run one isolated model-family inference worker and return a structured result."""
+    model_family = _validate_model_family(model_family)
+    command, outputs = _worker_command(
         config,
         audio_path=audio_path,
         output_dir=output_dir,
         enable_genre=enable_genre,
+        model_family=model_family,
+        enable_tags=enable_tags,
     )
     env = {**os.environ, **config.thread_env()}
     started = time.perf_counter()
@@ -546,6 +684,9 @@ def run_worker(
             duration_seconds=time.perf_counter() - started,
             error=f"inference worker timed out after {timeout_seconds}s",
             error_code="inference_timeout",
+            model_family=model_family,
+            tag_path=outputs.tag_path,
+            outputs=outputs,
         )
     except OSError as exc:
         return WorkerResult(
@@ -559,10 +700,13 @@ def run_worker(
             duration_seconds=time.perf_counter() - started,
             error=f"failed to launch inference worker: {exc}",
             error_code="worker_launch_failed",
+            model_family=model_family,
+            tag_path=outputs.tag_path,
+            outputs=outputs,
         )
 
     duration = time.perf_counter() - started
-    payload = _read_result_json(result_path)
+    payload = _read_result_json(outputs.result_path)
     stdout = _tail(completed.stdout)
     stderr = _tail(completed.stderr)
 
@@ -577,11 +721,24 @@ def run_worker(
     elif payload.get("success") is not True:
         error = str(payload.get("error") or "inference worker reported failure")
         error_code = "inference_failed"
-    elif not embedding_path.is_file() or embedding_path.stat().st_size <= 0:
-        error = f"embedding output is missing or empty: {embedding_path}"
+    elif payload.get("model_family") not in (None, model_family):
+        error = (
+            f"worker model family mismatch: expected {model_family}, "
+            f"got {payload.get('model_family')}"
+        )
         error_code = "invalid_output"
-    elif genre_path is not None and (not genre_path.is_file() or genre_path.stat().st_size <= 0):
-        error = f"genre output is missing or empty: {genre_path}"
+    elif not outputs.embedding_path.is_file() or outputs.embedding_path.stat().st_size <= 0:
+        error = f"embedding output is missing or empty: {outputs.embedding_path}"
+        error_code = "invalid_output"
+    elif outputs.genre_path is not None and (
+        not outputs.genre_path.is_file() or outputs.genre_path.stat().st_size <= 0
+    ):
+        error = f"genre output is missing or empty: {outputs.genre_path}"
+        error_code = "invalid_output"
+    elif outputs.tag_path is not None and (
+        not outputs.tag_path.is_file() or outputs.tag_path.stat().st_size <= 0
+    ):
+        error = f"tag output is missing or empty: {outputs.tag_path}"
         error_code = "invalid_output"
 
     if error is not None:
@@ -596,30 +753,36 @@ def run_worker(
             duration_seconds=duration,
             error=error,
             error_code=error_code,
+            model_family=model_family,
+            tag_path=outputs.tag_path,
+            outputs=outputs,
         )
 
     return WorkerResult(
         success=True,
         exit_code=completed.returncode,
-        embedding_path=embedding_path,
-        genre_path=genre_path,
+        embedding_path=outputs.embedding_path,
+        genre_path=outputs.genre_path,
         payload=payload,
         stdout=stdout,
         stderr=stderr,
         duration_seconds=duration,
+        model_family=model_family,
+        tag_path=outputs.tag_path,
+        outputs=outputs,
     )
 
 
-def validate_embedding_file(path: Path) -> Any:
+def validate_embedding_file(path: Path, *, expected_dim: int = EMBEDDING_DIM) -> Any:
     np = _import_numpy()
     try:
         emb = np.load(path, allow_pickle=False)
     except (OSError, ValueError) as exc:
         raise PipelineInitializationError(f"Unable to read embedding output: {path}") from exc
 
-    if emb.ndim != 2 or emb.shape[0] == 0 or emb.shape[1] != EMBEDDING_DIM:
+    if emb.ndim != 2 or emb.shape[0] == 0 or emb.shape[1] != expected_dim:
         raise PipelineInitializationError(
-            f"Unexpected embedding shape: {emb.shape}, expected (N, {EMBEDDING_DIM})"
+            f"Unexpected embedding shape: {emb.shape}, expected (N, {expected_dim})"
         )
     if emb.dtype != np.float32:
         raise PipelineInitializationError(f"Unexpected embedding dtype: {emb.dtype}, expected float32")
@@ -647,6 +810,33 @@ def validate_genre_file(path: Path, *, expected_frames: int) -> Any:
         raise PipelineInitializationError(f"Unexpected genre dtype: {preds.dtype}, expected float32")
     if not np.isfinite(preds).all():
         raise PipelineInitializationError("Genre prediction output contains non-finite values")
+    return preds
+
+
+def validate_tag_file(
+    path: Path,
+    *,
+    expected_frames: int,
+    expected_classes: int = MUSICNN_TAG_CLASSES,
+) -> Any:
+    np = _import_numpy()
+    try:
+        preds = np.load(path, allow_pickle=False)
+    except (OSError, ValueError) as exc:
+        raise PipelineInitializationError(f"Unable to read tag output: {path}") from exc
+
+    if preds.ndim != 2 or preds.shape[0] == 0 or preds.shape[1] != expected_classes:
+        raise PipelineInitializationError(
+            f"Unexpected tag prediction shape: {preds.shape}, expected (N, {expected_classes})"
+        )
+    if preds.shape[0] != expected_frames:
+        raise PipelineInitializationError(
+            f"Tag rows ({preds.shape[0]}) do not match embedding rows ({expected_frames})"
+        )
+    if preds.dtype != np.float32:
+        raise PipelineInitializationError(f"Unexpected tag dtype: {preds.dtype}, expected float32")
+    if not np.isfinite(preds).all():
+        raise PipelineInitializationError("Tag prediction output contains non-finite values")
     return preds
 
 
@@ -809,19 +999,20 @@ def _mark_track_failed(
         LOGGER.exception("Failed to mark track %s as FAILED", track_id)
 
 
-def _persist_track_results(
-    config: PipelineConfig,
+def _save_embedding_bundle(
     db: DatabaseManager,
     track_id: int,
     embedding: Any,
-    predictions: Any | None,
-) -> list[str]:
-    """Persist frame-level + mean-pooled embeddings and optional genre scores."""
+    *,
+    model_name: str,
+    model_version: str,
+) -> None:
+    """Persist frame-level and mean-pooled embeddings under one model identity."""
     db.save_embedding(
         track_id=track_id,
         embedding_kind="frame",
-        model_name=config.embedding_model_name,
-        model_version=config.embedding_model_version,
+        model_name=model_name,
+        model_version=model_version,
         values=embedding.tolist(),
         dtype=str(embedding.dtype),
     )
@@ -830,11 +1021,34 @@ def _persist_track_results(
     db.save_embedding(
         track_id=track_id,
         embedding_kind="pooled",
-        model_name=config.embedding_model_name,
-        model_version=config.embedding_model_version,
+        model_name=model_name,
+        model_version=model_version,
         values=pooled.tolist(),
         pooling="mean",
         dtype=str(pooled.dtype),
+    )
+
+
+def _top_labels(scores: Any, labels: list[str], top_n: int) -> list[str]:
+    count = max(1, min(top_n, len(labels)))
+    order = scores.argsort()[::-1][:count]
+    return [str(labels[int(index)]) for index in order]
+
+
+def _persist_track_results(
+    config: PipelineConfig,
+    db: DatabaseManager,
+    track_id: int,
+    embedding: Any,
+    predictions: Any | None,
+) -> list[str]:
+    """Persist EffNet embeddings and optional genre scores."""
+    _save_embedding_bundle(
+        db,
+        track_id,
+        embedding,
+        model_name=config.embedding_model_name,
+        model_version=config.embedding_model_version,
     )
 
     if predictions is None:
@@ -856,10 +1070,54 @@ def _persist_track_results(
         model_version=config.genre_model_version,
         scores_dtype=str(scores.dtype),
     )
+    return _top_labels(scores, labels, config.top_n)
 
-    top_n = max(1, min(config.top_n, len(labels)))
-    order = scores.argsort()[::-1][:top_n]
-    return [str(labels[int(index)]) for index in order]
+
+def _persist_musicnn_results(
+    config: PipelineConfig,
+    db: DatabaseManager,
+    track_id: int,
+    embedding: Any,
+    tags: Any,
+) -> list[str]:
+    """Persist MusiCNN embeddings and MSD tags without touching EffNet rows."""
+    _save_embedding_bundle(
+        db,
+        track_id,
+        embedding,
+        model_name=config.musicnn_model_name,
+        model_version=config.musicnn_model_version,
+    )
+
+    scores = tags.mean(axis=0, dtype=tags.dtype)
+    labels = _load_musicnn_labels(config.musicnn_labels_path)
+    if len(labels) != int(scores.shape[0]):
+        raise TrackProcessingError(
+            "invalid_output",
+            f"Tag labels ({len(labels)}) do not match prediction scores ({scores.shape[0]})",
+        )
+
+    db.save_tag_predictions(
+        track_id=track_id,
+        labels=labels,
+        scores=scores.tolist(),
+        model_name=config.musicnn_model_name,
+        model_version=config.musicnn_model_version,
+        scores_dtype=str(scores.dtype),
+    )
+    return _top_labels(scores, labels, config.top_n)
+
+
+def _families_for_scope(config: PipelineConfig, scope: ProcessingScope) -> tuple[str, ...]:
+    if scope not in {"effnet", "musicnn", "both"}:
+        raise ValueError(f"unsupported processing scope: {scope}")
+    if scope == "musicnn":
+        if not config.enable_musicnn:
+            raise TrackProcessingError("musicnn_disabled", "MusicNN scope requested while disabled")
+        return ("musicnn",)
+    if scope == "both":
+        return ("effnet", "musicnn") if config.enable_musicnn else ("effnet",)
+    return ("effnet",)
 
 
 def process_track(
@@ -869,21 +1127,28 @@ def process_track(
     track: dict[str, Any],
     *,
     temp_root: Path,
+    scope: ProcessingScope | None = None,
 ) -> TrackOutcome:
-    """Process a single track with per-track error isolation and cleanup."""
+    """Process one track for the selected model families, isolating failures."""
     track_id = int(track["id"])
     navidrome_track_id = str(track.get("navidrome_track_id") or "")
     title = str(track.get("title") or "<untitled>")
+    selected_scope: ProcessingScope = scope or track.get("_processing_scope") or "both"
+    families = _families_for_scope(config, selected_scope)
     started = time.perf_counter()
 
     run_dir = Path(temp_root) / "runs" / f"{track_id}-{uuid.uuid4().hex[:8]}"
     artifacts: list[Path | None] = []
     timings = {"download": 0.0, "prepare": 0.0, "inference": 0.0, "persist": 0.0}
+    shapes: dict[str, tuple[int, ...]] = {}
+    top_labels: dict[str, list[str]] = {}
 
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
         db.mark_track_processing(track_id)
-        LOGGER.info("Processing track %s (%s)", navidrome_track_id, title)
+        LOGGER.info(
+            "Processing track %s (%s) scope=%s", navidrome_track_id, title, selected_scope
+        )
 
         download_payload = {
             "id": navidrome_track_id,
@@ -911,55 +1176,85 @@ def process_track(
             artifacts.append(prepared_audio)
         timings["prepare"] = time.perf_counter() - step
 
-        _, embedding_path, genre_path, result_path = _worker_command(
-            config,
-            audio_path=prepared_audio,
-            output_dir=run_dir,
-            enable_genre=config.enable_genre,
-        )
-        artifacts.extend([embedding_path, genre_path, result_path])
-
-        result = run_worker(
-            config,
-            audio_path=prepared_audio,
-            output_dir=run_dir,
-            timeout_seconds=config.inference_timeout_seconds,
-            enable_genre=config.enable_genre,
-        )
-        timings["inference"] = result.duration_seconds
-        if not result.success:
-            raise TrackProcessingError(
-                result.error_code or "inference_failed",
-                result.error or "inference worker failed",
+        for family in families:
+            enable_genre = family == "effnet" and config.enable_genre
+            enable_tags = family == "musicnn"
+            _, outputs = _worker_command(
+                config,
+                audio_path=prepared_audio,
+                output_dir=run_dir,
+                enable_genre=enable_genre,
+                model_family=family,
+                enable_tags=enable_tags,
+            )
+            artifacts.extend(
+                [
+                    outputs.embedding_path,
+                    outputs.genre_path,
+                    outputs.tag_path,
+                    outputs.result_path,
+                ]
             )
 
-        embedding = validate_embedding_file(embedding_path)
-        predictions = None
-        if config.enable_genre:
-            assert genre_path is not None
-            predictions = validate_genre_file(
-                genre_path, expected_frames=int(embedding.shape[0])
-            )
+            worker_kwargs: dict[str, Any] = {
+                "audio_path": prepared_audio,
+                "output_dir": run_dir,
+                "timeout_seconds": config.inference_timeout_seconds,
+                "enable_genre": enable_genre,
+            }
+            if family == "musicnn":
+                worker_kwargs["model_family"] = "musicnn"
+                worker_kwargs["enable_tags"] = True
 
-        step = time.perf_counter()
-        top_genres = _persist_track_results(config, db, track_id, embedding, predictions)
+            result = run_worker(config, **worker_kwargs)
+            timings["inference"] += result.duration_seconds
+            if not result.success:
+                raise TrackProcessingError(
+                    result.error_code or "inference_failed",
+                    f"{family} worker failed: {result.error or 'unknown error'}",
+                )
+
+            step = time.perf_counter()
+            if family == "effnet":
+                embedding = validate_embedding_file(outputs.embedding_path)
+                predictions = None
+                if enable_genre:
+                    assert outputs.genre_path is not None
+                    predictions = validate_genre_file(
+                        outputs.genre_path, expected_frames=int(embedding.shape[0])
+                    )
+                labels = _persist_track_results(config, db, track_id, embedding, predictions)
+            else:
+                assert outputs.tag_path is not None
+                embedding = validate_embedding_file(
+                    outputs.embedding_path, expected_dim=MUSICNN_EMBEDDING_DIM
+                )
+                tags = validate_tag_file(
+                    outputs.tag_path, expected_frames=int(embedding.shape[0])
+                )
+                labels = _persist_musicnn_results(config, db, track_id, embedding, tags)
+
+            timings["persist"] += time.perf_counter() - step
+            shapes[family] = tuple(int(value) for value in embedding.shape)
+            if labels:
+                top_labels[family] = labels
+
         db.mark_track_completed(track_id)
-        timings["persist"] = time.perf_counter() - step
 
         duration = time.perf_counter() - started
         LOGGER.info(
             "Completed track %s in %.1fs (download=%.1fs prepare=%.1fs inference=%.1fs "
-            "persist=%.1fs) embedding=%s",
+            "persist=%.1fs) shapes=%s",
             navidrome_track_id,
             duration,
             timings["download"],
             timings["prepare"],
             timings["inference"],
             timings["persist"],
-            tuple(int(value) for value in embedding.shape),
+            shapes,
         )
-        if top_genres:
-            LOGGER.debug("Top genres for %s: %s", navidrome_track_id, ", ".join(top_genres))
+        for family, labels in top_labels.items():
+            LOGGER.debug("Top %s for %s: %s", family, navidrome_track_id, ", ".join(labels))
 
         return TrackOutcome(
             track_id=track_id,
@@ -998,6 +1293,7 @@ def process_tracks(
     *,
     temp_root: Path,
     repair_missing: bool = False,
+    backfill_musicnn: bool = False,
 ) -> ProcessingStats:
     """Process all eligible tracks sequentially, isolating failures per track."""
     stats = ProcessingStats()
@@ -1005,12 +1301,19 @@ def process_tracks(
     started = time.perf_counter()
 
     for track in iter_eligible_tracks(
-        config, db, repair_missing=repair_missing, stats=selection_stats
+        config,
+        db,
+        repair_missing=repair_missing,
+        backfill_musicnn=backfill_musicnn,
+        stats=selection_stats,
     ):
-        outcome = process_track(config, db, client, track, temp_root=temp_root)
+        scope = track.get("_processing_scope") or "both"
+        outcome = process_track(config, db, client, track, temp_root=temp_root, scope=scope)
         stats.attempted += 1
         if outcome.success:
             stats.completed += 1
+            if scope == "musicnn":
+                stats.musicnn_backfilled += 1
         else:
             stats.failed += 1
         LOGGER.info(
@@ -1023,48 +1326,99 @@ def process_tracks(
     stats.repaired = selection_stats.selected_repair
     stats.duration_seconds = time.perf_counter() - started
     LOGGER.info(
-        "Track processing finished in %.1fs: attempted=%d completed=%d failed=%d repaired=%d",
+        "Track processing finished in %.1fs: attempted=%d completed=%d failed=%d "
+        "repaired=%d musicnn_backfilled=%d",
         stats.duration_seconds,
         stats.attempted,
         stats.completed,
         stats.failed,
         stats.repaired,
+        stats.musicnn_backfilled,
     )
     return stats
 
 
 def run_smoke_test(config: PipelineConfig, client: NavidromeClient) -> None:
-    """Verify the worker end-to-end with 10 seconds of synthetic audio."""
+    """Verify every enabled model family with 10 seconds of synthetic audio."""
     run_dir = Path(client.temp_dir) / "runs" / f"smoke-{uuid.uuid4().hex[:8]}"
     audio_path = run_dir / "smoke.wav"
-    _, embedding_path, genre_path, result_path = _worker_command(
-        config,
-        audio_path=audio_path,
-        output_dir=run_dir,
-        enable_genre=config.enable_genre,
-    )
-
+    artifacts: list[Path | None] = [audio_path]
+    families: tuple[str, ...] = ("effnet", "musicnn") if config.enable_musicnn else ("effnet",)
     started = time.perf_counter()
+
     try:
         _synth_smoke_wav(audio_path)
-        result = run_worker(
-            config,
-            audio_path=audio_path,
-            output_dir=run_dir,
-            timeout_seconds=config.smoke_test_timeout_seconds,
-            enable_genre=config.enable_genre,
-        )
-        if not result.success:
-            raise PipelineInitializationError(f"Inference smoke test failed: {result.error}")
+        errors: list[str] = []
+        summaries: list[str] = []
 
-        emb = validate_embedding_file(embedding_path)
-        message = f"Inference smoke test passed in {time.perf_counter() - started:.1f}s: embedding={tuple(emb.shape)}"
-        if config.enable_genre and genre_path is not None:
-            preds = validate_genre_file(genre_path, expected_frames=int(emb.shape[0]))
-            message += f" genre={tuple(preds.shape)}"
-        LOGGER.info(message)
+        for family in families:
+            enable_genre = family == "effnet" and config.enable_genre
+            enable_tags = family == "musicnn"
+            _, outputs = _worker_command(
+                config,
+                audio_path=audio_path,
+                output_dir=run_dir,
+                enable_genre=enable_genre,
+                model_family=family,
+                enable_tags=enable_tags,
+            )
+            artifacts.extend(
+                [
+                    outputs.embedding_path,
+                    outputs.genre_path,
+                    outputs.tag_path,
+                    outputs.result_path,
+                ]
+            )
+
+            worker_kwargs: dict[str, Any] = {
+                "audio_path": audio_path,
+                "output_dir": run_dir,
+                "timeout_seconds": config.smoke_test_timeout_seconds,
+                "enable_genre": enable_genre,
+            }
+            if family == "musicnn":
+                worker_kwargs["model_family"] = "musicnn"
+                worker_kwargs["enable_tags"] = True
+
+            try:
+                result = run_worker(config, **worker_kwargs)
+                if not result.success:
+                    errors.append(f"{family}: {result.error}")
+                    continue
+
+                expected_dim = MUSICNN_EMBEDDING_DIM if family == "musicnn" else EMBEDDING_DIM
+                emb = validate_embedding_file(outputs.embedding_path, expected_dim=expected_dim)
+                summary = f"{family}_embedding={tuple(emb.shape)}"
+
+                if enable_genre:
+                    assert outputs.genre_path is not None
+                    preds = validate_genre_file(
+                        outputs.genre_path, expected_frames=int(emb.shape[0])
+                    )
+                    summary += f" genre={tuple(preds.shape)}"
+                if outputs.tag_path is not None:
+                    tags = validate_tag_file(
+                        outputs.tag_path, expected_frames=int(emb.shape[0])
+                    )
+                    summary += f" tags={tuple(tags.shape)}"
+
+                summaries.append(summary)
+            except PipelineInitializationError as exc:
+                errors.append(f"{family}: {exc}")
+
+        if errors:
+            raise PipelineInitializationError(
+                "Inference smoke test failed: " + "; ".join(errors)
+            )
+
+        LOGGER.info(
+            "Inference smoke test passed in %.1fs: %s",
+            time.perf_counter() - started,
+            " ".join(summaries),
+        )
     finally:
-        _cleanup_artifacts(client, [audio_path, embedding_path, genre_path, result_path], run_dir)
+        _cleanup_artifacts(client, artifacts, run_dir)
 
 
 def initialize_pipeline(
@@ -1094,9 +1448,10 @@ def initialize_pipeline(
 
         preflight_models(config)
         LOGGER.info(
-            "Models ready: embedding=%s genre=%s",
+            "Models ready: embedding=%s genre=%s musicnn=%s",
             config.effnet_model_path.name,
             config.genre_model_path.name if config.enable_genre else "disabled",
+            config.musicnn_model_path.name if config.enable_musicnn else "disabled",
         )
 
         if client is None:
@@ -1153,6 +1508,7 @@ def run(
     *,
     skip_sync: bool = False,
     repair_missing: bool = False,
+    backfill_musicnn: bool = False,
 ) -> int:
     started = time.perf_counter()
     runtime = initialize_pipeline(config)
@@ -1168,21 +1524,26 @@ def run(
             runtime.client,
             temp_root=runtime.temp_root,
             repair_missing=repair_missing,
+            backfill_musicnn=backfill_musicnn,
         )
 
         stats = runtime.db.get_processing_stats()
         LOGGER.info(
-            "Pipeline run finished in %.1fs (mode=%s, genre=%s, repair_missing=%s): "
-            "attempted=%d completed=%d failed=%d repaired=%d | pending=%d processing=%d "
-            "completed=%d failed=%d",
+            "Pipeline run finished in %.1fs (mode=%s, genre=%s, musicnn=%s, "
+            "repair_missing=%s, backfill_musicnn=%s): "
+            "attempted=%d completed=%d failed=%d repaired=%d musicnn_backfilled=%d | "
+            "pending=%d processing=%d completed=%d failed=%d",
             time.perf_counter() - started,
             config.mode,
             "on" if config.enable_genre else "off",
+            "on" if config.enable_musicnn else "off",
             repair_missing,
+            backfill_musicnn,
             processing.attempted,
             processing.completed,
             processing.failed,
             processing.repaired,
+            processing.musicnn_backfilled,
             stats.get("pending", 0),
             stats.get("processing", 0),
             stats.get("completed", 0),
@@ -1221,14 +1582,30 @@ def main(argv: list[str] | None = None) -> int:
 
     previous_handler = _install_sigterm_handler()
     try:
-        return _execute(config, skip_sync=args.skip_sync, repair_missing=args.repair_missing)
+        return _execute(
+            config,
+            skip_sync=args.skip_sync,
+            repair_missing=args.repair_missing,
+            backfill_musicnn=args.backfill_musicnn,
+        )
     finally:
         _restore_signal_handler(previous_handler)
 
 
-def _execute(config: PipelineConfig, *, skip_sync: bool, repair_missing: bool) -> int:
+def _execute(
+    config: PipelineConfig,
+    *,
+    skip_sync: bool,
+    repair_missing: bool,
+    backfill_musicnn: bool = False,
+) -> int:
     try:
-        return run(config, skip_sync=skip_sync, repair_missing=repair_missing)
+        return run(
+            config,
+            skip_sync=skip_sync,
+            repair_missing=repair_missing,
+            backfill_musicnn=backfill_musicnn,
+        )
     except (NavidromeConfigError, NavidromeAuthenticationError) as exc:
         LOGGER.error("Navidrome authentication/configuration error: %s", exc)
         return EXIT_AUTH

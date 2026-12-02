@@ -134,7 +134,7 @@ class DatabaseManager:
             conn.execute(
                 """
                 INSERT INTO schema_version (id, version, updated_at)
-                VALUES (1, 1, ?)
+                VALUES (1, 2, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     version = excluded.version,
                     updated_at = excluded.updated_at
@@ -233,6 +233,24 @@ class DatabaseManager:
 
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS tag_predictions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id INTEGER NOT NULL,
+                    model_name TEXT NOT NULL,
+                    model_version TEXT NOT NULL,
+                    labels_json TEXT NOT NULL,
+                    scores_blob BLOB NOT NULL,
+                    scores_dtype TEXT NOT NULL,
+                    scores_len INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE,
+                    UNIQUE (track_id, model_name, model_version)
+                )
+                """
+            )
+
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_tracks_status_queue
                 ON tracks(status, next_retry_at, processing_started_at)
                 """
@@ -247,6 +265,12 @@ class DatabaseManager:
                 """
                 CREATE INDEX IF NOT EXISTS idx_genre_predictions_track
                 ON genre_predictions(track_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tag_predictions_track
+                ON tag_predictions(track_id)
                 """
             )
 
@@ -878,6 +902,70 @@ class DatabaseManager:
             """
             SELECT *
             FROM genre_predictions
+            WHERE track_id = ? AND model_name = ? AND model_version = ?
+            """,
+            (track_id, model_name, model_version),
+        ).fetchone()
+        return self._row_to_dict(row)
+
+    def save_tag_predictions(
+        self,
+        *,
+        track_id: int,
+        labels: Sequence[str],
+        scores: Sequence[float],
+        model_name: str,
+        model_version: str,
+        scores_dtype: str = "float32",
+    ) -> None:
+        if len(labels) == 0:
+            raise ValueError("labels must not be empty")
+        if len(labels) != len(scores):
+            raise ValueError("labels and scores must have same length")
+
+        score_blob, score_len = serialize_float32_vector(scores)
+        labels_json = json.dumps(list(labels), sort_keys=False)
+        now = _utc_now_iso()
+
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO tag_predictions (
+                    track_id, model_name, model_version, labels_json,
+                    scores_blob, scores_dtype, scores_len, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_id, model_name, model_version)
+                DO UPDATE SET
+                    labels_json = excluded.labels_json,
+                    scores_blob = excluded.scores_blob,
+                    scores_dtype = excluded.scores_dtype,
+                    scores_len = excluded.scores_len,
+                    created_at = excluded.created_at
+                """,
+                (
+                    track_id,
+                    model_name,
+                    model_version,
+                    labels_json,
+                    score_blob,
+                    scores_dtype,
+                    score_len,
+                    now,
+                ),
+            )
+
+    def get_tag_predictions(
+        self,
+        *,
+        track_id: int,
+        model_name: str,
+        model_version: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            """
+            SELECT *
+            FROM tag_predictions
             WHERE track_id = ? AND model_name = ? AND model_version = ?
             """,
             (track_id, model_name, model_version),
