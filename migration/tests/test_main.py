@@ -4,15 +4,19 @@ import contextlib
 import io
 import json
 import os
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from migration.checkpoint import open_checkpoint
 from migration.config import MigrationConfigError, PoCConfig
 from migration.main import main
-from migration.metadata_provider import APIConfigError
+from migration.metadata_provider import APIConfigError, APIError
 from migration.models import (
     AcoustIDLookupResult,
     AcoustIDMatch,
@@ -36,6 +40,8 @@ def make_track(track_id: str) -> SelectedTrack:
         suffix="mp3",
         path=f"/music/{track_id}.mp3",
         status="COMPLETED",
+        embedding_blob=struct.pack("<1280f", *([1.0] * 1280)),
+        embedding_dim=1280,
     )
 
 
@@ -65,6 +71,7 @@ def make_config(root: Path) -> PoCConfig:
         download_max_bitrate=None,
         use_download_endpoint=False,
         log_level="CRITICAL",
+        checkpoint_path=root / "checkpoint.sqlite3",
     )
 
 
@@ -139,10 +146,14 @@ class MainTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _patches(self, tracks=None):
+    def _patches(self, tracks=None, config=None):
+        selected = self.tracks if tracks is None else tracks
         return (
-            patch("migration.main.load_config", return_value=self.config),
-            patch("migration.main.select_tracks", return_value=self.tracks if tracks is None else tracks),
+            patch("migration.main.load_config", return_value=config or self.config),
+            patch(
+                "migration.main.iter_tracks",
+                side_effect=lambda *args, **kwargs: iter(selected),
+            ),
             patch("migration.main._resolve_fpcalc", return_value="/usr/bin/fpcalc"),
             patch("migration.main.NavidromeClient", return_value=self.client),
             patch("migration.main.AcoustIDClient", return_value=self.acoustid_client),
@@ -157,8 +168,8 @@ class MainTests(unittest.TestCase):
             ),
         )
 
-    def _run(self, tracks=None, argv=None):
-        patches = self._patches(tracks)
+    def _run(self, tracks=None, argv=None, config=None, extra_patches=()):
+        patches = self._patches(tracks, config) + tuple(extra_patches)
         with contextlib.ExitStack() as stack:
             mocks = [stack.enter_context(item) for item in patches]
             stack.enter_context(patch.dict(os.environ, {}, clear=False))
@@ -286,6 +297,418 @@ class MainTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 exit_code = main(["--select-only"])
 
+        self.assertEqual(exit_code, 2)
+
+
+    def test_apply_persists_ready_tracks_and_writes_checkpoint(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+        db = Mock()
+        persist = Mock(side_effect=[101, 102])
+
+        exit_code, mocks = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=db),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(persist.call_count, 2)
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["migrated"], 2)
+        self.assertEqual(payload["summary"]["success"], 2)
+        self.assertEqual(payload["run"]["checkpoint_enabled"], True)
+        self.assertEqual(
+            [item["migration"]["status"] for item in payload["tracks"]],
+            ["persisted", "persisted"],
+        )
+        self.assertEqual(
+            [item["migration"]["track_id"] for item in payload["tracks"]],
+            [101, 102],
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            records = [store.get("1"), store.get("2")]
+        finally:
+            store.close()
+        self.assertEqual([record["status"] for record in records], ["MIGRATED", "MIGRATED"])
+        self.assertEqual([record["primary_mbid"] for record in records], ["recording-1", "recording-1"])
+        db.close.assert_called_once_with()
+
+    def test_apply_no_match_skips_database_and_checkpoints(self) -> None:
+        self.acoustid_client.lookup.return_value = make_no_match_acoustid_result()
+        self.musicbrainz_client.lookup_recordings.side_effect = (
+            lambda mbids: MusicBrainzLookupResult()
+        )
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+        persist = Mock()
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        persist.assert_not_called()
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["no_match"], 2)
+        self.assertEqual(payload["summary"]["migrated"], 0)
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            records = [store.get("1"), store.get("2")]
+        finally:
+            store.close()
+        self.assertEqual([record["status"] for record in records], ["NO_MATCH", "NO_MATCH"])
+
+    def test_apply_checkpoint_skips_already_migrated_tracks(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            store.mark_migrated("1", "recording-1", 1)
+        finally:
+            store.close()
+        persist = Mock(return_value=202)
+
+        exit_code, mocks = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        persist.assert_called_once()
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["selected"], 1)
+        self.assertEqual(payload["summary"]["skipped_checkpointed"], 1)
+        self.assertEqual(payload["tracks"][0]["source_track"]["navidrome_id"], "2")
+        select_call = mocks[1].call_args
+        self.assertEqual(select_call.kwargs["exclude_navidrome_ids"], ("1",))
+
+    def test_dry_run_does_not_open_checkpoint(self) -> None:
+        open_mock = Mock()
+
+        exit_code, _ = self._run(
+            argv=["--limit", "2"],
+            extra_patches=(patch("migration.main.open_checkpoint", open_mock),),
+        )
+
+        self.assertEqual(exit_code, 0)
+        open_mock.assert_not_called()
+        payload = self._load_only_output()
+        self.assertFalse(payload["run"]["checkpoint_enabled"])
+        self.assertIsNone(payload["run"]["checkpoint"])
+
+    def test_api_lookup_failure_is_checkpointed_with_stage_code(self) -> None:
+        self.acoustid_client.lookup.side_effect = APIError("AcoustID unavailable")
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+
+        exit_code, _ = self._run(
+            tracks=[make_track("1")],
+            argv=["--apply"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+            ),
+        )
+
+        self.assertEqual(exit_code, 1)
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            record = store.get("1")
+        finally:
+            store.close()
+        self.assertEqual(record["status"], "FAILED")
+        self.assertEqual(record["error_code"], "acoustid_error")
+
+    def test_persist_failure_marks_track_failed_in_checkpoint(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+        persist = Mock(side_effect=RuntimeError("write failed"))
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(persist.call_count, 2)
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["failed"], 2)
+        self.assertEqual(
+            [item["migration"]["status"] for item in payload["tracks"]],
+            ["failed", "failed"],
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            records = [store.get("1"), store.get("2")]
+        finally:
+            store.close()
+        self.assertEqual([record["status"] for record in records], ["FAILED", "FAILED"])
+        self.assertEqual([record["processing_attempts"] for record in records], [1, 1])
+        self.assertEqual(self.client.cleanup_temp_file.call_count, 2)
+
+    def test_explicit_track_ids_ignore_checkpoint_skip_state(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            store.mark_migrated("1", "recording-1", 1)
+        finally:
+            store.close()
+        persist = Mock(side_effect=[101, 102])
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--track-ids", "1", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(persist.call_count, 2)
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["selected"], 2)
+        self.assertEqual(payload["summary"]["skipped_checkpointed"], 0)
+
+    def test_apply_skips_failed_track_during_retry_cooldown(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+            checkpoint_retry_delay_seconds=3600,
+            checkpoint_max_retries=3,
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            store.mark_failed("1", "network down", 3600, error_code="network_error")
+        finally:
+            store.close()
+        persist = Mock(return_value=202)
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        persist.assert_called_once()
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["selected"], 1)
+        self.assertEqual(payload["summary"]["retry_cooldown"], 1)
+        self.assertEqual(payload["summary"]["retryable_failed"], 1)
+        self.assertEqual(payload["summary"]["skipped_retry_exhausted"], 0)
+        self.assertEqual(payload["tracks"][0]["source_track"]["navidrome_id"], "2")
+
+    def test_apply_skips_retry_exhausted_tracks(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+            checkpoint_retry_delay_seconds=0,
+            checkpoint_max_retries=2,
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            store.mark_failed("1", "first failure", 0)
+            store.mark_failed("1", "second failure", 0)
+        finally:
+            store.close()
+        persist = Mock(return_value=202)
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        persist.assert_called_once()
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["skipped_retry_exhausted"], 1)
+        self.assertEqual(payload["summary"]["retryable_failed"], 0)
+        self.assertEqual(payload["tracks"][0]["source_track"]["navidrome_id"], "2")
+
+    def test_apply_recovers_stale_processing_rows(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+            checkpoint_stale_seconds=60,
+        )
+        store = open_checkpoint(config.checkpoint_path)
+        try:
+            stale = datetime.now(timezone.utc) - timedelta(hours=1)
+            store.mark_processing("1", 1, now=stale)
+        finally:
+            store.close()
+        persist = Mock(side_effect=[101, 102])
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", persist),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(persist.call_count, 2)
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["stale_recovered"], 1)
+        self.assertEqual(payload["summary"]["selected"], 2)
+
+    def test_apply_run_summary_reports_mode_and_checkpoint(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+            checkpoint_path=self.root / "checkpoint.sqlite3",
+            test_max_tracks=9,
+        )
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--mode", "test", "--max-tracks", "2"],
+            config=config,
+            extra_patches=(
+                patch("migration.main.connect_database", return_value=Mock()),
+                patch("migration.main.ensure_schema"),
+                patch("migration.main.persist_track", Mock(return_value=101)),
+            ),
+        )
+
+        self.assertEqual(exit_code, 0)
+        payload = self._load_only_output()
+        self.assertEqual(payload["summary"]["mode"], "test")
+        self.assertEqual(payload["summary"]["max_tracks"], 2)
+        self.assertEqual(payload["summary"]["selection_order"], "t.id")
+        self.assertEqual(
+            payload["summary"]["checkpoint_path"], str(config.checkpoint_path)
+        )
+
+    def test_init_db_initializes_without_clients(self) -> None:
+        config = replace(
+            self.config,
+            database_url="postgresql://example/songanalyser",
+        )
+        initialize = Mock(return_value=True)
+
+        exit_code, mocks = self._run(
+            argv=["--init-db"],
+            config=config,
+            extra_patches=(patch("migration.main.initialize_database", initialize),),
+        )
+
+        self.assertEqual(exit_code, 0)
+        initialize.assert_called_once_with(config.database_url)
+        self.assertEqual(mocks[3].call_count, 0)  # NavidromeClient
+
+    def test_apply_requires_database_url(self) -> None:
+        config = replace(self.config, database_url=None)
+        connect = Mock()
+
+        exit_code, _ = self._run(
+            argv=["--apply", "--limit", "1"],
+            config=config,
+            extra_patches=(patch("migration.main.connect_database", connect),),
+        )
+
+        self.assertEqual(exit_code, 2)
+        connect.assert_not_called()
+
+    def test_apply_and_dry_run_are_mutually_exclusive(self) -> None:
+        exit_code, _ = self._run(argv=["--apply", "--dry-run"])
+        self.assertEqual(exit_code, 2)
+
+    def test_full_mode_defaults_to_unlimited_selection(self) -> None:
+        exit_code, mocks = self._run(argv=["--select-only"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(mocks[1].call_args.kwargs["limit"], 0)
+
+    def test_test_mode_uses_test_max_tracks(self) -> None:
+        config = replace(self.config, test_max_tracks=7)
+
+        exit_code, mocks = self._run(
+            argv=["--select-only", "--mode", "test"],
+            config=config,
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(mocks[1].call_args.kwargs["limit"], 7)
+
+    def test_max_tracks_overrides_mode_default(self) -> None:
+        config = replace(self.config, test_max_tracks=7)
+
+        exit_code, mocks = self._run(
+            argv=["--select-only", "--mode", "test", "--max-tracks", "2"],
+            config=config,
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(mocks[1].call_args.kwargs["limit"], 2)
+
+    def test_limit_and_max_tracks_are_mutually_exclusive(self) -> None:
+        exit_code, _ = self._run(argv=["--select-only", "--limit", "1", "--max-tracks", "2"])
+        self.assertEqual(exit_code, 2)
+
+    def test_checkpoint_options_require_apply(self) -> None:
+        exit_code, _ = self._run(argv=["--checkpoint", "checkpoint.sqlite3"])
+        self.assertEqual(exit_code, 2)
+
+        exit_code, _ = self._run(argv=["--no-checkpoint"])
         self.assertEqual(exit_code, 2)
 
 

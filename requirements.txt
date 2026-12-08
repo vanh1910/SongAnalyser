@@ -9,3 +9,4 @@ essentia-tensorflow>=2.1b6.dev1438
 numpy>=2.5,<3
 requests>=2.34,<3
 python-dotenv>=1.2,<2
+psycopg[binary]>=3.2,<4

@@ -226,7 +226,7 @@ def _dict_list(value: Any) -> list[dict[str, Any]]:
         return []
     if isinstance(value, dict):
         return [value]
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [item for item in value if isinstance(item, dict)]
     return []
 
@@ -318,19 +318,6 @@ def _extract_recording(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    url_rels: list[dict[str, Any]] = []
-    for relation in _dict_list(payload.get("relations")):
-        url_value = relation.get("url")
-        if not isinstance(url_value, dict) or not url_value.get("resource"):
-            continue
-        url_rels.append(
-            {
-                "type": relation.get("type"),
-                "url": url_value["resource"],
-                "target": relation.get("target"),
-            }
-        )
-
     return {
         "mbid": payload.get("id"),
         "title": payload.get("title"),
@@ -344,10 +331,39 @@ def _extract_recording(payload: dict[str, Any]) -> dict[str, Any]:
         "media": media,
         "genres": _named_items(payload.get("genres"), "genre"),
         "tags": _named_items(payload.get("tags"), "tag"),
-        "url_rels": url_rels,
+        "url_rels": simplify_url_relations(payload.get("relations")),
         "isrcs": payload.get("isrcs") or [],
         "artist_aliases": {},
     }
+
+
+def simplify_url_relations(value: Any) -> list[dict[str, str]]:
+    """Reduce MusicBrainz relations to unique, non-ended URL relations.
+
+    Accepts either raw MusicBrainz relations (``url`` is an object with a
+    ``resource`` field) or already-simplified ``{"type", "url"}`` entries.
+    """
+    relations: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for relation in _dict_list(value):
+        if relation.get("ended"):
+            continue
+        url_value = relation.get("url")
+        if isinstance(url_value, dict):
+            if str(relation.get("target-type") or "").lower() != "url":
+                continue
+            url = str(url_value.get("resource") or "").strip()
+        else:
+            url = str(url_value or "").strip()
+        if not url:
+            continue
+        relation_type = str(relation.get("type") or "").strip()
+        key = (relation_type, url)
+        if key in seen:
+            continue
+        seen.add(key)
+        relations.append({"type": relation_type, "url": url})
+    return relations
 
 
 def distinct_mbids(values: Iterable[str | None]) -> list[str]:
@@ -572,18 +588,22 @@ class MusicBrainzClient:
         if self.fetch_artist_aliases:
             for artist_mbid in artist_mbids:
                 payload, error = self._lookup_entity("artist", artist_mbid, self.artist_includes)
+                artist_payload = payload or {}
                 aliases = tuple(
                     str(item["name"])
-                    for item in _dict_list((payload or {}).get("aliases"))
+                    for item in _dict_list(artist_payload.get("aliases"))
                     if item.get("name")
                 )
                 aliases_by_mbid[artist_mbid] = aliases
                 artist_lookups.append(
                     MusicBrainzArtistLookup(
                         mbid=artist_mbid,
-                        raw_response=payload or {},
-                        name=(payload or {}).get("name"),
+                        raw_response=artist_payload,
+                        name=artist_payload.get("name"),
                         aliases=aliases,
+                        url_rels=tuple(
+                            simplify_url_relations(artist_payload.get("relations"))
+                        ),
                         error=error,
                     )
                 )
@@ -619,4 +639,5 @@ __all__ = [
     "MusicBrainzClient",
     "distinct_mbids",
     "distinct_recording_mbids",
+    "simplify_url_relations",
 ]

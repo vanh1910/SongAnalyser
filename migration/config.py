@@ -10,12 +10,23 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE_DB_PATH = PROJECT_ROOT / "temp" / "songanalyser.db"
 DEFAULT_TEMP_DIR = PROJECT_ROOT / "temp"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "migration" / "output"
+
+DEFAULT_EMBEDDING_MODEL_NAME = "discogs-effnet-bs64"
+DEFAULT_EMBEDDING_MODEL_VERSION = "1"
+DEFAULT_EMBEDDING_DIM = 1280
+
+DEFAULT_MAX_TRACKS_PER_RUN = 0
+DEFAULT_TEST_MAX_TRACKS = 5
+DEFAULT_CHECKPOINT_MAX_RETRIES = 3
+DEFAULT_CHECKPOINT_RETRY_DELAY_SECONDS = 60
+DEFAULT_CHECKPOINT_STALE_SECONDS = 1800
 
 DEFAULT_ACOUSTID_META = "recordings releases releasegroups isrcs"
 DEFAULT_MUSICBRAINZ_RECORDING_INCLUDES = (
@@ -125,6 +136,29 @@ class PoCConfig:
     use_download_endpoint: bool
     log_level: str
 
+    database_url: str | None = None
+    embedding_model_name: str = DEFAULT_EMBEDDING_MODEL_NAME
+    embedding_model_version: str = DEFAULT_EMBEDDING_MODEL_VERSION
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM
+    checkpoint_path: Path | None = None
+    max_tracks_per_run: int = DEFAULT_MAX_TRACKS_PER_RUN
+    test_max_tracks: int = DEFAULT_TEST_MAX_TRACKS
+    checkpoint_max_retries: int = DEFAULT_CHECKPOINT_MAX_RETRIES
+    checkpoint_retry_delay_seconds: int = DEFAULT_CHECKPOINT_RETRY_DELAY_SECONDS
+    checkpoint_stale_seconds: int = DEFAULT_CHECKPOINT_STALE_SECONDS
+
+    def validate_database_config(self) -> None:
+        """Validate PostgreSQL settings for commands that use the target DB."""
+        if not self.database_url:
+            raise MigrationConfigError(
+                "MIGRATION_DATABASE_URL is required for PostgreSQL commands"
+            )
+        parsed = urlsplit(self.database_url)
+        if parsed.scheme not in {"postgres", "postgresql"}:
+            raise MigrationConfigError(
+                "MIGRATION_DATABASE_URL must use a postgres:// or postgresql:// URL"
+            )
+
     def validate_api_config(self) -> None:
         """Validate settings needed for live AcoustID/MusicBrainz calls."""
         missing: list[str] = []
@@ -153,6 +187,13 @@ def load_config() -> PoCConfig:
     temp_dir_raw = os.getenv("MIGRATION_TEMP_DIR") or os.getenv(
         "SONGANALYSER_TEMP_DIR", str(DEFAULT_TEMP_DIR)
     )
+    temp_dir = project_path(temp_dir_raw)
+    checkpoint_raw = os.getenv("MIGRATION_CHECKPOINT_PATH")
+    checkpoint_path = (
+        project_path(checkpoint_raw)
+        if checkpoint_raw
+        else temp_dir / "migration_checkpoint.sqlite3"
+    )
 
     download_bitrate_raw = os.getenv("MIGRATION_DOWNLOAD_MAX_BITRATE") or os.getenv(
         "SONGANALYSER_DOWNLOAD_MAX_BITRATE"
@@ -178,7 +219,7 @@ def load_config() -> PoCConfig:
 
     return PoCConfig(
         source_db_path=project_path(source_db_raw),
-        temp_dir=project_path(temp_dir_raw),
+        temp_dir=temp_dir,
         output_dir=project_path(
             os.getenv("MIGRATION_OUTPUT_DIR", str(DEFAULT_OUTPUT_DIR))
         ),
@@ -226,10 +267,52 @@ def load_config() -> PoCConfig:
             False,
         ),
         log_level=os.getenv("MIGRATION_LOG_LEVEL", "INFO").upper(),
+        database_url=os.getenv("MIGRATION_DATABASE_URL", "").strip() or None,
+        embedding_model_name=(
+            os.getenv("MIGRATION_EMBED_MODEL_NAME", "").strip()
+            or DEFAULT_EMBEDDING_MODEL_NAME
+        ),
+        embedding_model_version=(
+            os.getenv("MIGRATION_EMBED_MODEL_VERSION", "").strip()
+            or DEFAULT_EMBEDDING_MODEL_VERSION
+        ),
+        embedding_dim=_get_int(
+            "MIGRATION_EMBED_DIM", DEFAULT_EMBEDDING_DIM, minimum=1
+        ),
+        checkpoint_path=checkpoint_path,
+        max_tracks_per_run=_get_int(
+            "MIGRATION_MAX_TRACKS_PER_RUN", DEFAULT_MAX_TRACKS_PER_RUN, minimum=0
+        ),
+        test_max_tracks=_get_int(
+            "MIGRATION_TEST_MAX_TRACKS", DEFAULT_TEST_MAX_TRACKS, minimum=1
+        ),
+        checkpoint_max_retries=_get_int(
+            "MIGRATION_CHECKPOINT_MAX_RETRIES",
+            DEFAULT_CHECKPOINT_MAX_RETRIES,
+            minimum=0,
+        ),
+        checkpoint_retry_delay_seconds=_get_int(
+            "MIGRATION_CHECKPOINT_RETRY_DELAY_SECONDS",
+            DEFAULT_CHECKPOINT_RETRY_DELAY_SECONDS,
+            minimum=0,
+        ),
+        checkpoint_stale_seconds=_get_int(
+            "MIGRATION_CHECKPOINT_STALE_SECONDS",
+            DEFAULT_CHECKPOINT_STALE_SECONDS,
+            minimum=1,
+        ),
     )
 
 
 __all__ = [
+    "DEFAULT_CHECKPOINT_MAX_RETRIES",
+    "DEFAULT_CHECKPOINT_RETRY_DELAY_SECONDS",
+    "DEFAULT_CHECKPOINT_STALE_SECONDS",
+    "DEFAULT_EMBEDDING_DIM",
+    "DEFAULT_EMBEDDING_MODEL_NAME",
+    "DEFAULT_EMBEDDING_MODEL_VERSION",
+    "DEFAULT_MAX_TRACKS_PER_RUN",
+    "DEFAULT_TEST_MAX_TRACKS",
     "MigrationConfigError",
     "PoCConfig",
     "load_config",

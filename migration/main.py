@@ -2,7 +2,8 @@
 
 The workflow processes one track at a time: select from SQLite, download one
 temporary audio file via the existing Navidrome client, fingerprint it, query
-AcoustID and MusicBrainz, export JSON, and clean up the audio in ``finally``.
+AcoustID and MusicBrainz, optionally persist the transformed track to
+PostgreSQL, export JSON, and clean up the audio in ``finally``.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import sys
 import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Sequence
 
 from lib_manager import (
@@ -23,49 +25,83 @@ from lib_manager import (
     NavidromeAuthenticationError,
     NavidromeClient,
     NavidromeConfigError,
+    NavidromeDownloadError,
     NavidromeNetworkError,
 )
 
+from .checkpoint import (
+    CheckpointError,
+    CheckpointSelection,
+    CheckpointStore,
+    open_checkpoint,
+)
 from .config import (
     MigrationConfigError,
     PoCConfig,
     load_config,
     project_path,
 )
-from .fingerprint import fingerprint_file
+from .embeddings import encode_embedding
+from .fingerprint import FingerprintError, fingerprint_file
 from .metadata_provider import (
     APIConfigError,
+    APIError,
     AcoustIDClient,
     MusicBrainzClient,
     distinct_recording_mbids,
 )
 from .models import IdentificationResult
-from .track_selector import TrackSelectionError, select_tracks
+from .postgres import (
+    MigrationDatabaseError,
+    connect_database,
+    ensure_schema,
+    initialize_database,
+    persist_track,
+)
+from .track_selector import TrackSelectionError, iter_tracks
+from .transform import transform_track
 
 
 logger = logging.getLogger(__name__)
 
+SELECTION_BATCH_SIZE = 100
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the PoC."""
+    """Parse CLI arguments for the migration runner."""
     parser = argparse.ArgumentParser(
         prog="python -m migration",
         description=(
-            "PoC: download a few Navidrome tracks, fingerprint them, query "
-            "AcoustID/MusicBrainz, and export raw responses to JSON."
+            "Download Navidrome tracks, fingerprint/identify them, and "
+            "optionally migrate matched metadata to PostgreSQL."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("full", "test"),
+        default="full",
+        help="Run mode: full processes all eligible tracks; test applies a small cap.",
+    )
+    parser.add_argument(
+        "--max-tracks",
+        type=int,
+        default=None,
+        help=(
+            "Maximum number of tracks to process. In full mode 0/unset means "
+            "unlimited; in test mode 0/unset uses MIGRATION_TEST_MAX_TRACKS."
         ),
     )
     parser.add_argument(
         "--limit",
         type=int,
-        default=5,
-        help="Number of random tracks to process (default: 5).",
+        default=None,
+        help="Deprecated alias for --max-tracks.",
     )
     parser.add_argument(
         "--track-ids",
         nargs="+",
         metavar="ID",
-        help="Explicit Navidrome track IDs; overrides --limit and --seed.",
+        help="Explicit Navidrome track IDs; overrides --max-tracks.",
     )
     parser.add_argument(
         "--select-only",
@@ -73,9 +109,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Print selected track metadata without downloading or API calls.",
     )
     parser.add_argument(
-        "--seed",
+        "--init-db",
+        action="store_true",
+        help="Create the PostgreSQL migration schema and exit.",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Persist transformed tracks to PostgreSQL and use the checkpoint.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Explicitly disable PostgreSQL writes and checkpointing (the default).",
+    )
+    checkpoint_group = parser.add_mutually_exclusive_group()
+    checkpoint_group.add_argument(
+        "--checkpoint",
         default=None,
-        help="Seed for deterministic random selection.",
+        help="Override the local SQLite resume checkpoint path (requires --apply).",
+    )
+    checkpoint_group.add_argument(
+        "--no-checkpoint",
+        action="store_true",
+        help="Disable reading/writing the local checkpoint (requires --apply).",
     )
     parser.add_argument(
         "--output-dir",
@@ -116,14 +173,73 @@ def _resolve_fpcalc(binary: str) -> str:
     )
 
 
+def _embedding_model_version(config: PoCConfig) -> int:
+    try:
+        value = int(config.embedding_model_version)
+    except ValueError as exc:
+        raise MigrationConfigError(
+            "MIGRATION_EMBED_MODEL_VERSION must be an integer, got "
+            f"{config.embedding_model_version!r}"
+        ) from exc
+    if not 1 <= value <= 32767:
+        raise MigrationConfigError(
+            "MIGRATION_EMBED_MODEL_VERSION must be between 1 and 32767"
+        )
+    return value
+
+
+def _resolve_max_tracks(args: argparse.Namespace, config: PoCConfig) -> int:
+    if args.max_tracks is not None and args.limit is not None:
+        raise MigrationConfigError("--max-tracks and --limit are mutually exclusive")
+    value = args.max_tracks if args.max_tracks is not None else args.limit
+    if value is None:
+        value = config.max_tracks_per_run
+    if value < 0:
+        raise MigrationConfigError("--max-tracks must be >= 0")
+    if args.mode == "test" and value <= 0:
+        value = config.test_max_tracks
+    return value
+
+
 def _error_text(exc: BaseException) -> str:
     message = " ".join(str(exc).split())
     return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
 
 
-def _serialize_track_result(result: IdentificationResult) -> dict[str, Any]:
-    return {
-        "source_track": asdict(result.source_track),
+def _error_code(exc: BaseException, stage: str | None = None) -> str:
+    if isinstance(exc, NavidromeDownloadError):
+        return "download_failed"
+    if isinstance(exc, NavidromeAuthenticationError):
+        return "auth_error"
+    if isinstance(exc, NavidromeNetworkError):
+        return "network_error"
+    if isinstance(exc, NavidromeAPIError):
+        return "navidrome_error"
+    if isinstance(exc, MigrationDatabaseError):
+        return "postgres_error"
+    if isinstance(exc, FingerprintError):
+        return "fingerprint_failed"
+    if isinstance(exc, APIConfigError):
+        return "api_config_error"
+    if isinstance(exc, APIError):
+        if stage == "acoustid":
+            return "acoustid_error"
+        if stage == "musicbrainz":
+            return "musicbrainz_error"
+        return "api_error"
+    if isinstance(exc, MigrationConfigError):
+        return "config_error"
+    if isinstance(exc, CheckpointError):
+        return "checkpoint_error"
+    return "unknown_error"
+
+
+def _serialize_track_result(
+    result: IdentificationResult,
+    migration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "source_track": result.source_track.to_dict(),
         "audio": {"inspection": result.audio_inspection or {}},
         "fingerprint": result.fingerprint.to_dict() if result.fingerprint else None,
         "acoustid": asdict(result.acoustid) if result.acoustid else None,
@@ -132,6 +248,9 @@ def _serialize_track_result(result: IdentificationResult) -> dict[str, Any]:
         "error": result.error,
         "reason": result.reason,
     }
+    if migration is not None:
+        payload["migration"] = migration
+    return payload
 
 
 def _write_output(output_dir: str | os.PathLike[str], payload: dict[str, Any]) -> str:
@@ -155,6 +274,16 @@ def _print_summary(payload: dict[str, Any], output_path: str) -> None:
         f"{summary['success']} success, {summary['no_match']} no match, "
         f"{summary['failed']} failed."
     )
+    if "migrated" in summary:
+        print(f"Persisted to PostgreSQL: {summary['migrated']} track(s).")
+    if summary.get("stale_recovered"):
+        print(f"Recovered stale checkpoint rows: {summary['stale_recovered']}.")
+    if summary.get("skipped_checkpointed"):
+        print(f"Skipped checkpointed tracks: {summary['skipped_checkpointed']}.")
+    if summary.get("skipped_retry_exhausted"):
+        print(f"Skipped retry-exhausted tracks: {summary['skipped_retry_exhausted']}.")
+    if summary.get("retry_cooldown"):
+        print(f"Skipped tracks still in retry cooldown: {summary['retry_cooldown']}.")
     print(
         f"AcoustID matches: {summary['acoustid_matches']}; "
         f"distinct recording MBIDs: {summary['distinct_recording_mbids']}; "
@@ -176,9 +305,20 @@ def _print_summary(payload: dict[str, Any], output_path: str) -> None:
 
 
 def _build_summary(
-    tracks: Sequence[Any],
+    selected: int,
     results: Sequence[IdentificationResult],
     global_failure: bool,
+    *,
+    mode: str = "full",
+    max_tracks: int = 0,
+    selection_order: str = "t.id",
+    checkpoint_path: str | None = None,
+    migrated: int = 0,
+    stale_recovered: int = 0,
+    skipped_checkpointed: int = 0,
+    skipped_retry_exhausted: int = 0,
+    retry_cooldown: int = 0,
+    retryable_failed: int = 0,
 ) -> dict[str, Any]:
     acoustid_matches = 0
     distinct_mbids = 0
@@ -199,11 +339,21 @@ def _build_summary(
     success = sum(1 for result in results if result.status == "success")
     no_match = sum(1 for result in results if result.status == "no_match")
     return {
-        "selected": len(tracks),
+        "mode": mode,
+        "max_tracks": max_tracks,
+        "selection_order": selection_order,
+        "checkpoint_path": checkpoint_path,
+        "selected": selected,
         "processed": len(results),
         "success": success,
         "no_match": no_match,
         "failed": len(results) - success - no_match,
+        "migrated": migrated,
+        "stale_recovered": stale_recovered,
+        "skipped_checkpointed": skipped_checkpointed,
+        "skipped_retry_exhausted": skipped_retry_exhausted,
+        "retry_cooldown": retry_cooldown,
+        "retryable_failed": retryable_failed,
         "acoustid_matches": acoustid_matches,
         "distinct_recording_mbids": distinct_mbids,
         "musicbrainz_recordings": mb_recordings,
@@ -229,8 +379,30 @@ def _cleanup_track_artifacts(
             logger.warning("Failed to remove temporary run directory %s: %s", run_dir, exc)
 
 
+def _resolve_checkpoint_path(
+    args: argparse.Namespace, config: PoCConfig
+) -> Path | None:
+    if args.no_checkpoint:
+        return None
+    if args.checkpoint:
+        return project_path(args.checkpoint)
+    return config.checkpoint_path
+
+
+def _legacy_checkpoint_path(config: PoCConfig) -> Path:
+    return config.temp_dir / "migration_checkpoint.jsonl"
+
+
+def _safe_checkpoint_call(description: str, callback: Any, *args: Any, **kwargs: Any) -> None:
+    """Checkpoint updates are best-effort and must not change a track outcome."""
+    try:
+        callback(*args, **kwargs)
+    except Exception as exc:
+        logger.warning("Unable to update checkpoint while %s: %s", description, exc)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the PoC and return a process exit code."""
+    """Run the migration workflow and return a process exit code."""
     args = parse_args(argv)
     try:
         config: PoCConfig = load_config()
@@ -245,23 +417,73 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = replace(config, log_level=args.log_level.upper())
     _configure_logging(config.log_level)
 
-    try:
-        if not config.source_db_path.is_file():
-            raise MigrationConfigError(f"Source database does not exist: {config.source_db_path}")
-        tracks = select_tracks(
-            config.source_db_path,
-            limit=args.limit,
-            track_ids=args.track_ids,
-            seed=args.seed,
+    if args.apply and args.dry_run:
+        print("Configuration error: --apply and --dry-run are mutually exclusive", file=sys.stderr)
+        return 2
+    if args.select_only and args.apply:
+        print("Configuration error: --select-only cannot be combined with --apply", file=sys.stderr)
+        return 2
+    if args.init_db and (args.apply or args.dry_run or args.select_only):
+        print(
+            "Configuration error: --init-db cannot be combined with "
+            "--apply, --dry-run, or --select-only",
+            file=sys.stderr,
         )
-    except (MigrationConfigError, TrackSelectionError) as exc:
+        return 2
+    if (args.checkpoint or args.no_checkpoint) and not args.apply:
+        print(
+            "Configuration error: checkpoint options require --apply",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        max_tracks = _resolve_max_tracks(args, config)
+    except MigrationConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    if args.select_only:
-        print(json.dumps([asdict(track) for track in tracks], indent=2, ensure_ascii=False))
+    if args.init_db:
+        try:
+            config.validate_database_config()
+            created = initialize_database(config.database_url)  # type: ignore[arg-type]
+        except (MigrationConfigError, MigrationDatabaseError) as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+        print(
+            "PostgreSQL migration schema initialized."
+            if created
+            else "PostgreSQL migration schema already present."
+        )
         return 0
 
+    checkpoint_path = _resolve_checkpoint_path(args, config) if args.apply else None
+
+    if args.select_only:
+        try:
+            if not config.source_db_path.is_file():
+                raise MigrationConfigError(
+                    f"Source database does not exist: {config.source_db_path}"
+                )
+            tracks = list(
+                iter_tracks(
+                    config.source_db_path,
+                    limit=max_tracks,
+                    track_ids=args.track_ids,
+                    embedding_model_name=config.embedding_model_name,
+                    embedding_model_version=config.embedding_model_version,
+                    embedding_dim=config.embedding_dim,
+                    batch_size=SELECTION_BATCH_SIZE,
+                )
+            )
+        except (MigrationConfigError, TrackSelectionError) as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps([track.to_dict() for track in tracks], indent=2, ensure_ascii=False))
+        return 0
+
+    fpcalc_binary: str | None = None
+    embedding_model_version: int | None = None
     try:
         config.validate_api_config()
         fpcalc_binary = _resolve_fpcalc(config.fpcalc_binary)
@@ -269,16 +491,61 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.output_dir.mkdir(parents=True, exist_ok=True)
         # NavidromeClient resolves SONGANALYSER_TEMP_DIR at construction time.
         os.environ["SONGANALYSER_TEMP_DIR"] = str(config.temp_dir)
+        if args.apply:
+            config.validate_database_config()
+            embedding_model_version = _embedding_model_version(config)
     except (MigrationConfigError, OSError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
+    db_connection: Any = None
+    checkpoint: CheckpointStore | None = None
+    checkpoint_state = CheckpointSelection((), 0, 0, 0, 0)
+    stale_recovered = 0
     client: NavidromeClient | None = None
     results: list[IdentificationResult] = []
+    migration_notes: list[dict[str, Any]] = []
     global_failure = False
+    selected = 0
     started_at = datetime.now(timezone.utc).isoformat()
+    mode = "apply" if args.apply else "dry-run"
+    exit_code = 0
 
     try:
+        if args.apply:
+            try:
+                db_connection = connect_database(config.database_url)  # type: ignore[arg-type]
+                ensure_schema(db_connection)
+                if checkpoint_path is not None:
+                    checkpoint = open_checkpoint(
+                        checkpoint_path,
+                        legacy_jsonl_path=_legacy_checkpoint_path(config),
+                    )
+                    stale_recovered = checkpoint.recover_stale_processing(
+                        config.checkpoint_stale_seconds
+                    )
+                    checkpoint_state = checkpoint.selection_state(
+                        max_retries=config.checkpoint_max_retries
+                    )
+                    if args.track_ids:
+                        # Explicit IDs ignore resume state but still update the checkpoint.
+                        checkpoint_state = CheckpointSelection((), 0, 0, 0, 0)
+                    if stale_recovered:
+                        logger.info(
+                            "Recovered %d stale PROCESSING checkpoint row(s)",
+                            stale_recovered,
+                        )
+            except (MigrationConfigError, MigrationDatabaseError, CheckpointError) as exc:
+                print(f"Configuration error: {exc}", file=sys.stderr)
+                return 2
+
+        if not config.source_db_path.is_file():
+            print(
+                f"Configuration error: Source database does not exist: {config.source_db_path}",
+                file=sys.stderr,
+            )
+            return 2
+
         try:
             client = NavidromeClient()
             client.test_connection()
@@ -315,93 +582,222 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Configuration error: {exc}", file=sys.stderr)
             return 2
 
-        for track in tracks:
-            result = IdentificationResult(
-                source_track=track,
-                fingerprint=None,
-                acoustid=None,
-                musicbrainz=None,
-                status="failed",
-                error=None,
+        try:
+            track_iterator = iter_tracks(
+                config.source_db_path,
+                limit=max_tracks,
+                track_ids=args.track_ids,
+                embedding_model_name=config.embedding_model_name,
+                embedding_model_version=config.embedding_model_version,
+                embedding_dim=config.embedding_dim,
+                exclude_navidrome_ids=checkpoint_state.excluded_ids,
+                batch_size=SELECTION_BATCH_SIZE,
             )
-            download_path: str | None = None
-            run_dir: Any = None
-
-            try:
-                safe_id = "".join(
-                    char if char.isalnum() or char in "-_" else "_"
-                    for char in track.navidrome_id
-                )[:80] or "track"
-                run_dir = client.temp_dir / "migration" / f"{safe_id}-{uuid.uuid4().hex[:8]}"
-                run_dir.mkdir(parents=True, exist_ok=False)
-
-                download_path = client.download_track(
-                    track.download_payload(),
-                    temp_dir=run_dir,
-                    format=config.download_format,
-                    max_bitrate=config.download_max_bitrate,
-                    use_download_endpoint=config.use_download_endpoint,
+            excluded_ids = set(checkpoint_state.excluded_ids)
+            for track in track_iterator:
+                if track.navidrome_id in excluded_ids:
+                    continue
+                selected += 1
+                result = IdentificationResult(
+                    source_track=track,
+                    fingerprint=None,
+                    acoustid=None,
+                    musicbrainz=None,
+                    status="failed",
+                    error=None,
                 )
-                inspection = client.inspect_audio_file(download_path)
-                result.audio_inspection = inspection
-                if inspection.get("exists") is False or inspection.get("valid") is False:
-                    raise RuntimeError(f"Downloaded audio is invalid: {download_path}")
+                migration_note: dict[str, Any] = {
+                    "mode": mode,
+                    "status": "processing",
+                }
+                download_path: str | None = None
+                run_dir: Any = None
+                stage = "download"
 
-                fingerprint = fingerprint_file(
-                    download_path,
-                    fpcalc_binary=fpcalc_binary,
-                    timeout_seconds=config.fingerprint_timeout_seconds,
-                )
-                result.fingerprint = fingerprint
-
-                acoustid_result = acoustid_client.lookup(fingerprint.value, fingerprint.duration_seconds)
-                result.acoustid = acoustid_result
-
-                recording_mbids = distinct_recording_mbids(acoustid_result.matches)
-                result.musicbrainz = musicbrainz_client.lookup_recordings(recording_mbids)
-                if acoustid_result.matches:
-                    result.status = "success"
-                else:
-                    result.status = "no_match"
-                    result.reason = "no_acoustid_matches"
-                    logger.info(
-                        "Track %s had no AcoustID matches; MusicBrainz output will be empty",
+                if checkpoint is not None:
+                    _safe_checkpoint_call(
+                        "marking processing",
+                        checkpoint.mark_processing,
                         track.navidrome_id,
+                        track.local_id,
                     )
-            except (
-                APIConfigError,
-                MigrationConfigError,
-                NavidromeAuthenticationError,
-                NavidromeConfigError,
-            ) as exc:
-                result.error = _error_text(exc)
-                logger.error("Global failure while processing %s: %s", track.navidrome_id, exc)
-                global_failure = True
-            except Exception as exc:
-                result.error = _error_text(exc)
-                logger.warning("Track %s failed: %s", track.navidrome_id, exc)
-            finally:
-                assert client is not None
-                _cleanup_track_artifacts(client, download_path, run_dir)
 
-            results.append(result)
-            if global_failure:
-                break
+                try:
+                    safe_id = "".join(
+                        char if char.isalnum() or char in "-_" else "_"
+                        for char in track.navidrome_id
+                    )[:80] or "track"
+                    run_dir = client.temp_dir / "migration" / f"{safe_id}-{uuid.uuid4().hex[:8]}"
+                    run_dir.mkdir(parents=True, exist_ok=False)
+
+                    download_path = client.download_track(
+                        track.download_payload(),
+                        temp_dir=run_dir,
+                        format=config.download_format,
+                        max_bitrate=config.download_max_bitrate,
+                        use_download_endpoint=config.use_download_endpoint,
+                    )
+                    inspection = client.inspect_audio_file(download_path)
+                    result.audio_inspection = inspection
+                    if inspection.get("exists") is False or inspection.get("valid") is False:
+                        raise RuntimeError(f"Downloaded audio is invalid: {download_path}")
+
+                    stage = "fingerprint"
+                    fingerprint = fingerprint_file(
+                        download_path,
+                        fpcalc_binary=fpcalc_binary,
+                        timeout_seconds=config.fingerprint_timeout_seconds,
+                    )
+                    result.fingerprint = fingerprint
+
+                    stage = "acoustid"
+                    acoustid_result = acoustid_client.lookup(
+                        fingerprint.value, fingerprint.duration_seconds
+                    )
+                    result.acoustid = acoustid_result
+
+                    recording_mbids = distinct_recording_mbids(acoustid_result.matches)
+                    stage = "musicbrainz"
+                    result.musicbrainz = musicbrainz_client.lookup_recordings(recording_mbids)
+                    if not acoustid_result.matches:
+                        logger.info(
+                            "Track %s had no AcoustID matches; MusicBrainz output will be empty",
+                            track.navidrome_id,
+                        )
+
+                    transform_result = transform_track(
+                        track, acoustid_result, result.musicbrainz
+                    )
+                    if transform_result.status != "ready" or transform_result.payload is None:
+                        result.status = "no_match"
+                        result.reason = transform_result.reason
+                        migration_note.update(
+                            status="no_match", reason=transform_result.reason
+                        )
+                        if checkpoint is not None:
+                            _safe_checkpoint_call(
+                                "marking no-match",
+                                checkpoint.mark_no_match,
+                                track.navidrome_id,
+                                transform_result.reason,
+                                track.local_id,
+                            )
+                    else:
+                        transformed = transform_result.payload
+                        if track.embedding_blob is None:
+                            raise RuntimeError(
+                                "Selected track is missing its pooled embedding blob"
+                            )
+                        encoded = encode_embedding(
+                            track.embedding_blob,
+                            dim=track.embedding_dim or config.embedding_dim,
+                        )
+                        if args.apply:
+                            assert db_connection is not None
+                            assert embedding_model_version is not None
+                            db_track_id = persist_track(
+                                db_connection,
+                                transformed,
+                                encoded,
+                                model_version=embedding_model_version,
+                            )
+                            migration_note.update(
+                                status="persisted",
+                                primary_mbid=transformed.primary_mbid,
+                                track_id=db_track_id,
+                            )
+                            if checkpoint is not None:
+                                _safe_checkpoint_call(
+                                    "marking migrated",
+                                    checkpoint.mark_migrated,
+                                    track.navidrome_id,
+                                    transformed.primary_mbid,
+                                    track.local_id,
+                                )
+                        else:
+                            migration_note.update(
+                                status="ready",
+                                primary_mbid=transformed.primary_mbid,
+                            )
+                        result.status = "success"
+                except (
+                    APIConfigError,
+                    CheckpointError,
+                    MigrationConfigError,
+                    MigrationDatabaseError,
+                    NavidromeAuthenticationError,
+                    NavidromeConfigError,
+                ) as exc:
+                    result.error = _error_text(exc)
+                    migration_note.update(status="failed", error=result.error)
+                    logger.error(
+                        "Global failure while processing %s: %s", track.navidrome_id, exc
+                    )
+                    global_failure = True
+                    if checkpoint is not None:
+                        _safe_checkpoint_call(
+                            "resetting failed track",
+                            checkpoint.reset_pending,
+                            track.navidrome_id,
+                        )
+                except Exception as exc:
+                    result.error = _error_text(exc)
+                    migration_note.update(status="failed", error=result.error)
+                    logger.warning("Track %s failed: %s", track.navidrome_id, exc)
+                    if checkpoint is not None:
+                        _safe_checkpoint_call(
+                            "recording failure",
+                            checkpoint.mark_failed,
+                            track.navidrome_id,
+                            result.error,
+                            config.checkpoint_retry_delay_seconds,
+                            error_code=_error_code(exc, stage),
+                            local_track_id=track.local_id,
+                        )
+                finally:
+                    assert client is not None
+                    _cleanup_track_artifacts(client, download_path, run_dir)
+
+                results.append(result)
+                migration_notes.append(migration_note)
+                if global_failure:
+                    break
+        except TrackSelectionError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            exit_code = 2
     finally:
         if client is not None:
             try:
                 client.close()
             except Exception as exc:  # closing the session must not crash reporting
                 logger.warning("Failed to close Navidrome client: %s", exc)
+        if checkpoint is not None:
+            try:
+                checkpoint.close()
+            except Exception as exc:
+                logger.warning("Failed to close checkpoint: %s", exc)
+        if db_connection is not None:
+            try:
+                db_connection.close()
+            except Exception as exc:
+                logger.warning("Failed to close PostgreSQL connection: %s", exc)
 
+    if exit_code != 0:
+        return exit_code
+
+    migrated = sum(
+        1 for note in migration_notes if note.get("status") == "persisted"
+    )
     payload = {
         "run": {
             "started_at": started_at,
             "finished_at": datetime.now(timezone.utc).isoformat(),
-            "selection_mode": "explicit" if args.track_ids else "random",
-            "limit": args.limit,
+            "run_mode": args.mode,
+            "mode": mode,
+            "max_tracks": max_tracks,
+            "selection_mode": "explicit" if args.track_ids else "ordered",
+            "selection_order": "t.id",
             "track_ids": args.track_ids or [],
-            "seed": args.seed,
             "source_db": str(config.source_db_path),
             "temp_dir": str(config.temp_dir),
             "output_dir": str(config.output_dir),
@@ -409,9 +805,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             "acoustid_meta": config.acoustid_meta,
             "musicbrainz_recording_includes": config.musicbrainz_recording_includes,
             "musicbrainz_artist_includes": config.musicbrainz_artist_includes,
+            "checkpoint": str(checkpoint_path) if checkpoint_path else None,
+            "checkpoint_enabled": checkpoint is not None,
+            "embedding_model_version": embedding_model_version,
         },
-        "summary": _build_summary(tracks, results, global_failure),
-        "tracks": [_serialize_track_result(result) for result in results],
+        "summary": _build_summary(
+            selected,
+            results,
+            global_failure,
+            mode=args.mode,
+            max_tracks=max_tracks,
+            selection_order="t.id",
+            checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
+            migrated=migrated,
+            stale_recovered=stale_recovered,
+            skipped_checkpointed=checkpoint_state.terminal,
+            skipped_retry_exhausted=checkpoint_state.retry_exhausted,
+            retry_cooldown=checkpoint_state.cooldown,
+            retryable_failed=checkpoint_state.retryable,
+        ),
+        "tracks": [
+            _serialize_track_result(result, note)
+            for result, note in zip(results, migration_notes)
+        ],
     }
     output_path = _write_output(config.output_dir, payload)
     _print_summary(payload, output_path)

@@ -11,6 +11,7 @@ from migration.metadata_provider import (
     AcoustIDClient,
     MusicBrainzClient,
     distinct_recording_mbids,
+    simplify_url_relations,
 )
 
 
@@ -364,6 +365,96 @@ class MusicBrainzClientTests(unittest.TestCase):
             limiter=FakeLimiter(),
         )
         self.assertEqual(client.headers["User-Agent"], "SongAnalyserPoC/0.1 (test@example.com)")
+
+
+class SimplifyUrlRelationsTests(unittest.TestCase):
+    def test_keeps_only_url_relations_and_deduplicates(self) -> None:
+        relations = [
+            {
+                "type": "official homepage",
+                "target-type": "url",
+                "url": {"resource": " https://example.com "},
+            },
+            {
+                "type": "official homepage",
+                "target-type": "url",
+                "url": {"resource": "https://example.com"},
+            },
+            {
+                "type": "discogs",
+                "target-type": "url",
+                "url": {"resource": ""},
+            },
+            {
+                "type": "wikidata",
+                "target-type": "url",
+                "url": {"resource": "https://wikidata.org/wiki/Q1"},
+            },
+            {
+                "type": "member of band",
+                "target-type": "artist",
+                "url": {"resource": "https://example.com/band"},
+            },
+            {
+                "type": "official homepage",
+                "target-type": "url",
+                "ended": True,
+                "url": {"resource": "https://ended.example"},
+            },
+            {
+                "type": "no target type",
+                "url": {"resource": "https://no-target.example"},
+            },
+            {"type": "streaming", "url": "https://stream.example"},
+        ]
+
+        self.assertEqual(
+            simplify_url_relations(relations),
+            [
+                {"type": "official homepage", "url": "https://example.com"},
+                {"type": "wikidata", "url": "https://wikidata.org/wiki/Q1"},
+                {"type": "streaming", "url": "https://stream.example"},
+            ],
+        )
+
+    def test_artist_lookup_retains_simplified_relations(self) -> None:
+        session = Mock()
+        session.get.side_effect = [
+            fake_response(RECORDING_1),
+            fake_response(
+                {
+                    "id": "artist-1",
+                    "name": "Artist One",
+                    "aliases": [],
+                    "relations": [
+                        {
+                            "type": "official homepage",
+                            "target-type": "url",
+                            "url": {"resource": "https://example.com/artist"},
+                        }
+                    ],
+                }
+            ),
+        ]
+        client = MusicBrainzClient(
+            "SongAnalyserPoC/0.1",
+            "test@example.com",
+            session=session,
+            limiter=FakeLimiter(),
+            sleep=Mock(),
+        )
+
+        result = client.lookup_recordings(["recording-1"])
+
+        self.assertEqual(len(result.artists), 1)
+        self.assertEqual(
+            result.artists[0].url_rels,
+            ({"type": "official homepage", "url": "https://example.com/artist"},),
+        )
+        self.assertEqual(
+            result.recordings[0].extracted["url_rels"],
+            [{"type": "URL", "url": "https://example.com/song-one"}],
+        )
 
 
 if __name__ == "__main__":

@@ -9,8 +9,18 @@ This project currently includes:
 - A sequential processing pipeline in `pipeline.py` with isolated Essentia inference in `inference_worker.py`; the worker runs one model family per invocation (EffNet and, optionally, MusiCNN).
 - Environment-driven configuration in `pipeline_config.py`.
 - A read-only `similarity_report.py` for neighbor, genre, and optional MSD tag reports.
+- A migration runner under [`migration/`](migration/README.md) (read-only SQLite selection, Chromaprint/AcoustID/MusicBrainz identification, pure metadata/embedding transforms, and optional idempotent PostgreSQL persistence; separate from the core pipeline).
 
 The database layer is intentionally simple and explicit (no ORM) to keep maintenance easy and behavior predictable.
+
+## Documentation
+
+- [Architecture Overview](docs/ARCHITECTURE.md) — repository layout, module dependencies, end-to-end flow, and `.env`/path invariants.
+- [Core Pipeline & Inference Reference](docs/CORE_PIPELINE.md) — `pipeline.py` CLI/exit codes/error taxonomy, all `SONGANALYSER_*` settings, Essentia model/tensor specs (`inference_worker.py`), and `NavidromeClient` (`lib_manager.py`).
+- [SQLite Database & Similarity Reporting](docs/DATABASE_AND_REPORTING.md) — `db_manager.py` schema v2, track status lifecycle, binary storage, and `similarity_report.py` CLI/deduplication/JSON schema.
+- [Developer & Testing Guide](docs/DEVELOPMENT.md) — environment setup, `unittest` suite inventory, and operational notes.
+- [MusiCNN Integration Plan](MUSICNN_PLAN.md) — completed phased design record for MusiCNN embeddings and MSD tags.
+- [Migration Runner README](migration/README.md) & [Migration Plan](migration/MIGRATION_PLAN.md) — isolated migration CLI, PostgreSQL schema/persistence, and design record.
 
 ## Processing Pipeline
 
@@ -28,13 +38,13 @@ Execution phases:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install --pre -r requirements.txt
 cp .env.example .env   # then fill in Navidrome credentials
 ```
 
-If your pip resolver skips pre-releases, use `pip install --pre -r requirements.txt`.
+`--pre` is recommended because `essentia-tensorflow` ships as a pre-release wheel. Ensure `ffmpeg` is available on `PATH` (or set `SONGANALYSER_FFMPEG`) as a fallback when Navidrome returns non-WAV or invalid WAV audio.
 
-Install the **`essentia-tensorflow`** build, not plain `essentia`: only the TF-enabled wheel provides `TensorflowPredictEffnetDiscogs` and `TensorflowPredict2D`. It ships CPython 3.14 manylinux wheels (`>=2.1b6.dev1438`), so the pipeline and worker share one environment.
+Install the **`essentia-tensorflow`** build, not plain `essentia`: only the TF-enabled wheel provides `TensorflowPredictEffnetDiscogs`, `TensorflowPredict2D`, and `TensorflowPredictMusiCNN`. It ships CPython 3.14 manylinux wheels (`>=2.1b6.dev1438`), so the pipeline and worker share one environment.
 
 ### Model files
 
@@ -84,7 +94,7 @@ Exit codes: `0` success, `1` unexpected failure, `2` configuration/model/preflig
 
 ### Configuration
 
-All settings are environment variables (see `.env.example`). Relative paths resolve against the project root, not the current directory.
+All settings are environment variables (see `.env.example` and [docs/CORE_PIPELINE.md](docs/CORE_PIPELINE.md) for full details). Relative paths resolve against the project root, except `SONGANALYSER_TEMP_DIR`, which `lib_manager.py` resolves relative to the current working directory—prefer absolute paths or run from the project root.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -92,14 +102,19 @@ All settings are environment variables (see `.env.example`). Relative paths reso
 | `SONGANALYSER_DB_PATH` | `temp/songanalyser.db` | SQLite database |
 | `SONGANALYSER_TEMP_DIR` | `temp` | Downloads, inference outputs, run directories |
 | `SONGANALYSER_MODEL_DIR` | `models` | Model directory |
+| `SONGANALYSER_EFFNET_MODEL` | `discogs-effnet-bs64-1.pb` | EffNet embedding graph file |
+| `SONGANALYSER_GENRE_MODEL` | `genre_discogs400-discogs-effnet-1.pb` | Discogs 400 genre graph file |
+| `SONGANALYSER_GENRE_LABELS` | `genre_discogs400-discogs-effnet-1.json` | 400 Discogs genre labels |
 | `SONGANALYSER_MUSICNN_MODEL` | `msd-musicnn-1.pb` | MusiCNN graph file |
 | `SONGANALYSER_MUSICNN_LABELS` | `msd-musicnn-1.json` | 50 MSD tag labels |
+| `SONGANALYSER_WORKER_PYTHON` | `sys.executable` | Python interpreter used for `inference_worker.py` |
 | `SONGANALYSER_ENABLE_GENRE` | `true` | Toggle genre prediction |
 | `SONGANALYSER_ENABLE_MUSICNN` | `false` | Toggle opt-in MusiCNN analysis |
-| `SONGANALYSER_MUSICNN_MODEL_NAME` | `msd-musicnn` | Stored model key for MusiCNN embeddings/tags |
-| `SONGANALYSER_MUSICNN_MODEL_VERSION` | `1` | Stored model version for MusiCNN rows |
+| `SONGANALYSER_EMBED_MODEL_NAME` / `VERSION` | `discogs-effnet-bs64` / `1` | Stored model key/version for EffNet embeddings |
+| `SONGANALYSER_GENRE_MODEL_NAME` / `VERSION` | `genre-discogs400-discogs-effnet` / `1` | Stored model key/version for Discogs genres |
+| `SONGANALYSER_MUSICNN_MODEL_NAME` / `VERSION` | `msd-musicnn` / `1` | Stored model key/version for MusiCNN embeddings/tags |
 | `SONGANALYSER_MAX_TRACKS_PER_RUN` | `0` | Limit per run (`0` = unlimited) |
-| `SONGANALYSER_TEST_MAX_TRACKS` | `5` | Limit applied in `--mode test` when unset |
+| `SONGANALYSER_TEST_MAX_TRACKS` | `5` | Limit applied in `--mode test` when unset or `0` |
 | `SONGANALYSER_BATCH_SIZE` | `50` | Queue/batch fetch size |
 | `SONGANALYSER_TIMEOUT` | `600` | Worker inference timeout (seconds) |
 | `SONGANALYSER_SMOKE_TEST_TIMEOUT` | `180` | Smoke-test timeout (seconds) |
@@ -114,7 +129,8 @@ All settings are environment variables (see `.env.example`). Relative paths reso
 | `SONGANALYSER_TARGET_CHANNELS` | `1` | ffmpeg fallback channel count |
 | `SONGANALYSER_MAX_SECONDS` | `0` | Truncate audio before inference (`0` = full track) |
 | `SONGANALYSER_FFMPEG` | `ffmpeg` | ffmpeg binary used only as a fallback |
-| `SONGANALYSER_THREADS` | `1` | TensorFlow/OpenMP thread limit for the worker |
+| `SONGANALYSER_TOP_N` | `10` | Top genre/tag labels logged at `DEBUG` level |
+| `SONGANALYSER_THREADS` | `1` (`.env.example`: `4`) | TensorFlow/OpenMP thread limit for the worker |
 | `SONGANALYSER_LOG_LEVEL` | `INFO` | Logging level |
 
 ### Processing status semantics
